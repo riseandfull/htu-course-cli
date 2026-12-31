@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>选课助手</title>
+<meta name="page-key" content="__REQUEST_KEY__">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui.css">
+<script defer src="/ui.js"></script>
+<script defer src="/network.js"></script>
+<script defer src="/columns.js"></script>
+<script defer src="/debug.js"></script>
+<script defer src="/bridge.js"></script>
+</head>
+<body data-t="sage">
+<div id="demo" hidden class="f" role="region" aria-label="演示控制"></div>
+<div id="app" hidden>
+  <aside id="side" aria-label="导航"></aside>
+  <main id="main">
+    <div id="bar" class="f"></div>
+    <div id="alerts"><div id="note"></div><div id="filters" hidden></div></div>
+    <div id="list" class="sc" tabindex="0" role="grid" aria-label="列表"></div>
+    <section id="pane" aria-label="详情"></section>
+    <footer id="mon" class="f" role="status"></footer>
+  </main>
+</div>
+<div id="login" hidden></div>
+<div id="mask" hidden></div><div id="toast"></div>
+<div id="tip" role="tooltip" hidden></div>
+<div id="connection" role="alert" hidden></div>
+</body>
+</html>

@@ -19,7 +19,13 @@
    python -B -c "import cryptography, PIL.Image, json5"
    ```
 
-   若缺少依赖，可在准备使用的 Python 环境中运行 `python -m pip install -r requirements.txt`。启动脚本不会自行安装。
+   若缺少依赖，请在项目根目录用同一个 Python 环境运行以下命令。启动脚本不会自行安装。
+
+   ```powershell
+   python -X utf8 -m pip install -r requirements.txt
+   ```
+
+   旧版压缩包若出现 `UnicodeDecodeError: 'gbk'`，可直接使用上面的命令按 UTF-8 读取依赖文件，无需更改 Windows 的系统编码。
 
 2. 双击根目录的 **[启动选课助手.cmd](启动选课助手.cmd)**，或执行以下命令。
 

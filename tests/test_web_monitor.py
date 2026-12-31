@@ -83,6 +83,56 @@ class WebMonitorTests(OfflineCase):
         self.assertEqual(self.record.call_args.args[1], Outcome.ACK)
         self.assertFalse(self.mon.due())
 
+    def test_capacity_message_keeps_four_sections_in_order_across_rounds(self):
+        # 复现截图里的四个满班，前两个教学班同名。只有提示文字来自截图。
+        self.site.rows[14]["kcmc"] = self.site.rows[4]["kcmc"]
+        rows = self.rows(5, 15, 20, 25)
+        message = "选课人数超出，请选其他课程"
+        send = Mock(side_effect=lambda req: _json({"code": -1, "message": message}))
+        self.desk.session._exchange = send
+        self.mon.start(rows, "auto", 5)
+        self.mon.tick()
+        state = self.mon.snapshot()
+        self.assertEqual((state["st"], state["q"], state["sub"]), ("running", 1, 4))
+        self.assertTrue(all(t["st"] == "active" and "等下一轮" in t["note"] for t in state["tg"]))
+        self.clock += 4
+        self.mon.tick()
+        self.assertEqual(send.call_count, 4)
+        self.clock += 1
+        self.mon.tick()
+        self.assertEqual(self.mon.snapshot()["sub"], 8)
+        self.assertTrue(self.mon.running)
+        self.mon.end()
+        self.clock += 60
+        self.mon.tick()
+        self.assertEqual([c.args[0].selector for c in send.call_args_list], [ADD] * 8)
+        self.assertEqual([(c.args[0]["kcrwdm"], c.args[1]) for c in self.record.call_args_list],
+                         [(row["kcrwdm"], Outcome.FULL) for row in rows] * 2)
+        self.assertTrue(all(message in c.args[2] for c in self.record.call_args_list))
+
+    def test_single_capacity_reply_keeps_monitoring_but_warning_or_verification_stops(self):
+        message = "选课人数超出，请选其他课程"
+        for rejection in ({"code": -412, "message": message},
+                          {"code": -1, "data": True, "message": message},
+                          {"code": -1, "message": message + "，是否继续？"},
+                          {"code": -1, "message": "本学期选课人数超出个人限制"}):
+            with self.subTest(rejection=rejection):
+                send = Mock(side_effect=[
+                    _json({"code": -1, "data": False, "message": "选课人数超出, 请选其他课程！"}),
+                    _json(rejection)])
+                self.desk.session._exchange = send
+                self.mon.start(self.rows(5), "auto", 5)
+                self.mon.tick()
+                self.assertTrue(self.mon.running)
+                self.assertEqual(self.record.call_args.args[1], Outcome.FULL)
+                self.clock += 5
+                self.mon.tick()
+                self.assertFalse(self.mon.running)
+                self.assertEqual(self.record.call_args.args[1], Outcome.STOPPED)
+                self.clock += 5
+                self.mon.tick()
+                self.assertEqual(send.call_count, 2)
+
     def test_closed_group_keeps_exact_targets_until_manually_stopped(self):
         self.site.case = "closed"
         self.mon.start(self.rows(1, 5), "auto", 7)

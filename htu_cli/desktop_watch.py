@@ -24,12 +24,12 @@ def configure(parent, desk, row):
     label(body, "真实联网" if live else "离线模拟", color=RED if live else GREEN,
           bold=True).pack(fill="x", pady=(0, 4))
     dialog.reading(body, "\n\n".join(describe_target(desk.session, r) for r in targets), 8 if batch else 6)
-    label(body, PERIOD + " 时间仅供参考，启动后立即查询。\n学校采用名额缓释。已选少于限选仅表示可能有机会。"
+    label(body, PERIOD + " 时间仅供参考，是否受理由教务判断。\n学校采用名额缓释。"
           "请保持电脑唤醒、窗口运行。会话过期时需要本人重新登录。",
           13, MUTED, wraplength=590).pack(fill="x")
     line = box(body)
     line.pack(fill="x", pady=(8, 6))
-    label(line, "查询间隔（秒）").pack(side="left")
+    label(line, "每轮间隔（秒）").pack(side="left")
     outline, interval = field(line, width=7)
     outline.pack(side="left", padx=12)
     interval.insert(0, "5")
@@ -37,11 +37,11 @@ def configure(parent, desk, row):
     auto = tk.BooleanVar(win, True)
     option = tk.Checkbutton(body, variable=auto, font=font(14, True), fg=RED,
                             bg=body["bg"], activebackground=body["bg"], anchor="w",
-                            text="发现空位自动选课，名额已满时继续监控")
+                            text="立即自动选课，名额已满或非选课时间时继续监控")
     option.pack(fill="x")
     task = tuple(map(task_id, targets)) if batch else task_id(row)
-    label(body, "仅为上方教学班自动提交普通选课，不再弹窗确认。取消勾选可改为仅提醒。"
-          "成功后继续监控其余目标，遇到验证、警告或不明结果时停止。",
+    label(body, "每轮直接为上方教学班逐门提交，不查人数和已选，不再弹窗确认。"
+          "成功后继续监控其余目标，遇到验证、警告或不明结果时停止。取消勾选仅查询名额并提醒。",
           13, AMBER, wraplength=590).pack(fill="x", pady=(3, 7))
     result = []
     def accept():
@@ -91,8 +91,8 @@ class WatchPanel:
         try:
             for row in rows:
                 self.desk.session.check_add(task_id(row))
-                if seat_opportunity(row) is None:
-                    raise ClientError("有课程的限选或已选人数不明确，请刷新列表核实。")
+                if not self.desk.board.eligible(task_id(row)):
+                    raise ClientError("有课程已选上或待核对，请更新监控目标。")
         except ClientError as exc:
             self.notice(str(exc), AMBER)
             return
@@ -100,6 +100,9 @@ class WatchPanel:
         if not settings:
             return
         seconds, authorized = settings
+        if authorized is None and any(seat_opportunity(row) is None for row in rows):
+            self.notice("有课程人数不明确，无法开启名额提醒，请刷新列表核实。", AMBER)
+            return
         expected = tuple(map(task_id, rows)) if group else task_id(rows[0])
         if authorized is not None and authorized != expected:
             self.notice("所选任务已更改，请重新启动监控。", AMBER)
@@ -118,10 +121,11 @@ class WatchPanel:
             if group and len(rows) > 1:
                 watch = GroupWatch(self.desk.catalog, rows, seat_opportunity, interval=seconds,
                                    authorized_tasks=tuple(map(task_id, rows)) if auto else None,
-                                   clock=self.desk.clock)
+                                   direct=auto, clock=self.desk.clock)
             else:
                 watch = Watch(self.desk.catalog, rows[0], seat_opportunity, interval=seconds,
-                              authorized_task=task_id(rows[0]) if auto else None, clock=self.desk.clock)
+                              authorized_task=task_id(rows[0]) if auto else None,
+                              direct=auto, clock=self.desk.clock)
         except ClientError as exc:
             self.notice(str(exc), AMBER)
             return
@@ -254,7 +258,9 @@ class WatchPanel:
             self.watch_timer = self.root.after(250, self._watch_tick)
             return
         title = self.watch_label
-        self.monitor.config(text=f"{title}　|　{self.watch_mode}　|　正在核对人数")
+        auto = self._plan[2]
+        action = "正在提交监控选课" if auto else "正在核对人数"
+        self.monitor.config(text=f"{title}　|　{self.watch_mode}　|　{action}")
         board = self.desk.board
         group = isinstance(watch, GroupWatch)
 
@@ -270,34 +276,38 @@ class WatchPanel:
                     for row, outcome, report in watch.updates:
                         if outcome is not None:
                             board.record(row, outcome, report)
-            if not group and watch.submissions > before and result.row:
-                board.record(result.row, result.outcome or Outcome.FULL, ui.summary())
+            if not group and watch.submissions > before and result.row and result.outcome:
+                board.record(result.row, result.outcome, ui.summary())
             return result
 
         def finish(result, report):
             updates = ([row for row, _, _ in watch.updates] if group else
                        [result.row] if result.row else [])
             changed = {key_of(row): row for row in updates}
-            for key, row in changed.items():
-                if key in board.candidates:
-                    board.candidates[key].update(row)
-                if key in board.watched:
-                    board.watched[key].update(row)
-            for current in self.page.rows:
-                if key_of(current) in changed:
-                    current.update(changed[key_of(current)])
+            # 自动选课沿用授权时的快照，不能用它覆盖手动刷新的课程人数。
+            if not auto:
+                for key, row in changed.items():
+                    if key in board.candidates:
+                        board.candidates[key].update(row)
+                    if key in board.watched:
+                        board.watched[key].update(row)
+                for current in self.page.rows:
+                    if key_of(current) in changed:
+                        current.update(changed[key_of(current)])
             if changed:
                 self._sync_rows(set(changed))
             people = ""
             if group:
                 people = f"剩余 {len(watch.pending)} 门"
+            elif auto:
+                people = result.outcome.value if result.outcome else "等待回执"
             elif result.row:
                 row = result.row
                 people = (f"已选 {course_value(self.desk.session, row, 'jxbrs')} / "
                           f"限选 {course_value(self.desk.session, row, 'pkrs')}")
-            totals = f"累计查询 {watch.polls} 次 · 提交 {watch.submissions} 次"
+            totals = f"累计 {watch.polls} 轮 · 提交 {watch.submissions} 次"
             if self.watch is not watch:
-                if result.outcome is None:
+                if result.outcome in (None, Outcome.FULL, Outcome.NOT_OPEN):
                     return
                 # 手动暂停恰好发生在写入期间。展示回执后结束原授权。
                 self.stop_watch()
@@ -315,4 +325,4 @@ class WatchPanel:
             self.root.bell()
             dialog.details(self.root, "监控结束 · " + title,
                            result.message + "\n" + totals + "\n" + people + "\n\n" + dialog.reply_first(report))
-        self._job("正在核对监控课程", work, finish, action="watch")
+        self._job(action, work, finish, action="watch")

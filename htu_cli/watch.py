@@ -81,11 +81,14 @@ def _validate(catalog, row):
 class _Monitor:
     """仅以单调时钟计算间隔与退避，是否受理由教务系统决定。"""
 
-    def __init__(self, catalog, opportunity, interval, authorization, monotonic):
+    def __init__(self, catalog, opportunity, interval, authorization, monotonic, direct):
         if type(interval) is not int or not 5 <= interval <= 86400:
             raise ClientError("观察间隔请填写 5 至 86400 之间的整数秒。")
         if not callable(opportunity):
             raise ClientError("请指定可核实的名额条件。")
+        if direct and not authorization:
+            raise ClientError("直接提交需要授权具体教学班。")
+        self._direct = direct
         self._catalog = catalog
         self._opportunity = opportunity
         self._authorization = authorization
@@ -196,7 +199,7 @@ class _Monitor:
         before = self._catalog.session.add_count
         try:
             outcome = attempt(self._catalog, task, False, consent, before_send=self._check,
-                              candidate=row, listed=True, batch_selected=selected)
+                              candidate=row, listed=True, batch_selected=selected, direct_monitor=self._direct)
         finally:
             self.submissions += self._catalog.session.add_count - before
         return outcome, "\n".join(consent.responses)
@@ -206,13 +209,14 @@ class Watch(_Monitor):
     """绑定单个会话和教学班。未授权具体任务号时只提醒。"""
 
     def __init__(self, catalog: Catalog, row: dict, opportunity: Callable[[dict], bool | None],
-                 *, interval=5, authorized_task: str | None = None, clock=None, monotonic=time.monotonic):
+                 *, interval=5, authorized_task: str | None = None, clock=None, monotonic=time.monotonic,
+                 direct=False):
         task = _validate(catalog, row)
         self._candidate = row.copy()
         if authorized_task is not None and (type(authorized_task) is not str or authorized_task != task):
             raise ClientError("获授权的任务号与指定课程不一致，未开始观察。")
         authorization = None if authorized_task is None else (task,)
-        super().__init__(catalog, opportunity, interval, authorization, monotonic)
+        super().__init__(catalog, opportunity, interval, authorization, monotonic, direct)
 
     @property
     def task(self):
@@ -223,8 +227,21 @@ class Watch(_Monitor):
         self._catalog.session.check_add(self.task)
 
     def _observe(self, ui):
-        # 每轮只按名称查询一次，仍以原任务号、课程名和教学班核实唯一性。
         self.polls += 1
+        if self._direct:
+            self._check_config()
+            row = self._candidate.copy()
+            outcome, _ = self._send(row, ui)
+            if outcome in (Outcome.FULL, Outcome.NOT_OPEN):
+                # 暂停或结束可能发生在等待响应时，仍须保留本次回执。
+                delay = self.interval if self.active else None
+                if delay:
+                    self._due = self._monotonic() + delay
+                return WatchResult(outcome.value + ("，等待下一轮。" if delay else "，已停止。"),
+                                   delay, row, outcome)
+            return WatchResult("监控已结束。" + outcome.value + "，请核对已选记录。",
+                               row=row, outcome=outcome)
+        # 仅提醒和兼容的余量观察模式按名称核实机会。
         page = self._catalog.available(self._candidate["kcmc"])
         self._check()
         if len(page.rows) != page.total:
@@ -245,11 +262,11 @@ class Watch(_Monitor):
 
 
 class GroupWatch(_Monitor):
-    """一个监控组共用一份实时清单。仅本次运行的队列随结果缩减，原课程列表不变。"""
+    """仅本次运行的队列随结果缩减，原课程列表不变。直接监控逐门使用已授权的行。"""
 
     def __init__(self, catalog: Catalog, rows: list[dict], opportunity: Callable[[dict], bool | None],
                  *, interval=5, authorized_tasks: tuple[str, ...] | None = None, clock=None,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, direct=False):
         if not isinstance(rows, list) or not rows:
             raise ClientError("请先指定要监控的教学班。")
         self._pending = {_validate(catalog, row): row.copy() for row in rows}
@@ -259,7 +276,7 @@ class GroupWatch(_Monitor):
                 type(authorized_tasks) is not tuple or authorized_tasks != tuple(self._pending)):
             raise ClientError("授权的任务号或顺序与监控组不一致，未开始观察。")
         self._new_round()
-        super().__init__(catalog, opportunity, interval, authorized_tasks, monotonic)
+        super().__init__(catalog, opportunity, interval, authorized_tasks, monotonic, direct)
 
     @property
     def pending(self) -> dict[str, dict]:
@@ -299,6 +316,12 @@ class GroupWatch(_Monitor):
             if self._catalog.session.write_state(task) == "unknown":
                 raise ClientError("监控组存在上次操作结果未知的课程，请先核对已选。")
         self.polls += 1
+        if self._direct:
+            self._check_config()
+            self.updates = [(row.copy(), None, "等待提交") for row in self._pending.values()]
+            # 本轮成功的课程仅用于同名去重，不可以当作完整的已选清单覆盖界面。
+            with self._catalog.session.write_phase():
+                return self._submit_group(list(self._pending), set(), ui, [])
         found = self._available()
         ready, missing = [], set()
         for task, target in self._pending.items():
@@ -328,12 +351,12 @@ class GroupWatch(_Monitor):
             self._check()
             self.selected = self._catalog.selected()
             self._check()
-            return self._submit_group(ready, missing, ui)
+            return self._submit_group(ready, missing, ui, self.selected)
 
-    def _submit_group(self, ready, missing, ui):
-        keys = {printable(row.get("kcrwdm")) for row in self.selected}
-        names = {printable(row.get("kcmc")) for row in self.selected}
-        if "" in keys or "" in names or len(keys) != len(self.selected):
+    def _submit_group(self, ready, missing, ui, selected):
+        keys = {printable(row.get("kcrwdm")) for row in selected}
+        names = {printable(row.get("kcmc")) for row in selected}
+        if "" in keys or "" in names or len(keys) != len(selected):
             self.selected = None
             raise ClientError("已选清单不足以核对监控目标，已暂停整组。")
         indexes = {task: i for i, task in enumerate(self._pending)}
@@ -356,14 +379,14 @@ class GroupWatch(_Monitor):
             if task not in self._pending:
                 continue
             row = self._pending[task]
-            outcome, report = self._send(row, ui, self.selected)
+            outcome, report = self._send(row, ui, selected)
             self.updates[indexes[task]] = (row.copy(), outcome, report)
             if outcome is Outcome.ACK:
                 succeeded += 1
-                self.selected.append(self._pending.pop(task))
+                selected.append(self._pending.pop(task))
                 names.add(row["kcmc"])
                 skip_selected()
-            elif outcome is not Outcome.FULL:
+            elif outcome not in (Outcome.FULL, Outcome.NOT_OPEN):
                 return WatchResult(f"监控组已暂停。任务 {task} {outcome.value}，请核对已选记录。",
                                    row=row, outcome=outcome)
         if not self._pending:

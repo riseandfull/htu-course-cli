@@ -18,7 +18,7 @@ const fmtWeeks = w => {
 };
 const COL = {
   title:{n:'课程', w:180, flex:1}, t:{n:'教师', w:58}, time:{n:'时间', w:108}, weeks:{n:'周次', w:118},
-  num:{n:'已选 / 限选', w:112, tip:'查询时的人数。名额可能延迟释放，有余量也不一定能选上。'}, st:{n:'状态', w:66}, watch:{n:'监控', w:46},
+  num:{n:'已选 / 限选', w:112, tip:'人数仅为快照。自动选课不按人数判断，实际结果以教务回执为准。'}, st:{n:'状态', w:66}, watch:{n:'监控', w:46},
   loc:{n:'地点', w:138}, credits:{n:'学分', w:42}, wd:{n:'退选', w:46}, id:{n:'任务号', w:84}, hours:{n:'学时', w:42}, cls:{n:'分类', w:164}, grp:{n:'大类', w:90}, mode:{n:'方式', w:46},
   candidate:{n:'候选', w:40, tip:'点击星星加入或移出候选'}, act:{n:'选课', w:46},
   recent:{n:'最近一轮',w:150}, at:{n:'时间',w:94}, outcome:{n:'结果',w:78}, reply:{n:'教务返回',w:140,flex:1.4},
@@ -329,13 +329,17 @@ function watchPlan(){
   const why=ids.length?'':!S.watch.length?'请先添加监控课程':S.manage?'请勾选尚未选上且无需核对的课程':'名单里的课程都已选上或待核对';
   return {ids,mode,iv:S.wset.iv,why};
 }
-function watchControls(){
-  const on=live(), plan=on?M:watchPlan();
-  const mode=plan.mode==='auto'?'自动选课':'仅提醒';
+function watchControls(plan){
+  const on=live();
+  const mode=plan.mode==='auto'?'自动选课 · 直接提交':'仅提醒 · 不提交';
   const pause=M.st==='paused'?bt('继续','resume','s'):M.st==='running'?bt('暂停','pause','s'):'';
   const actions=on?pause+bt('停止监控','end','r s',{why:M.st==='ending'?'正在等待本轮结束':''}):
     bt('一键监控 · '+plan.ids.length+' 门','watchNow','k s',{why:plan.why});
-  return `<div class="hero-controls"><div class="f">${actions}</div><span class="mu">${mode} · 每 ${plan.iv} 秒</span></div>`;
+  return `<div class="hero-controls"><div class="f">${actions}</div><span class="mu">${mode} · 间隔 ${plan.iv} 秒</span></div>`;
+}
+function watchProgress(){
+  if(M.fly==='submit')return `已提交 ${esc(M.flyId)}，等待回执`;
+  return M.mode==='auto'?'正在处理本轮选课':'正在查询名额';
 }
 function toolbar(){
   const open=paneVisible(), label=open?'收起详情':'展开详情';
@@ -433,7 +437,9 @@ const PAGE = {
   watch() {
     if (!S.watch.length && !live()) return em('监控名单是空的', '在课程或候选里打开“监控”开关', bt('去看课程', 'go', 'k', {v:'search'}));
     const on = live(), run = M.st === 'running', say1 = {idle:'未启动', ended:'已结束', paused:'已暂停', pausing:'正在暂停', ending:'正在结束'}[M.st];
-    const sub = run ? (M.fly === 'submit' ? `已提交 ${M.flyId}，等待回执` : M.fly ? '正在查询' : '后查询下一轮') : M.st === 'idle' ? (S.manage?'只监控本次勾选的课程':'已选上、待核对的课程会自动跳过') : M.st === 'paused' ? '不会自动恢复' : M.st === 'ended' ? esc(M.why) : '等待已发出的请求';
+    const sub = run ? (M.fly ? watchProgress() : '后开始下一轮') : M.st === 'idle' ? (S.manage?'只监控本次勾选的课程':'已选上、待核对的课程会自动跳过') : M.st === 'paused' ? '不会自动恢复' : M.st === 'ended' ? esc(M.why) : '等待已发出的请求';
+    const plan = on ? M : watchPlan();
+    const snapshot = plan.mode==='auto' ? ' · 人数仅为快照' : '';
     const rows=plainTable('watch',rowsOf('watch'),(id,cells)=>{
       const c=BY[id], w=watchState(id), t=M.tg.find(x=>x.id===id);
       const tone={run:'acc',hold:'mu',off:t?.st==='done'?'ok':t?.st==='held'?'warn':'mu'}[w.k];
@@ -444,7 +450,7 @@ const PAGE = {
         recent:`<span class="mu el" data-tip="${esc(t?.note||'')}">${esc(on||M.st==='ended'?t?.note||'下次开始时加入':'')}</span>`
       })}</div>`;
     });
-    return `<div class="f hero ${run ? '' : 'off'}"><div><div class="big n">${run ? (M.fly ? '…' : `<span class="cd" data-t="${M.next}"></span>`) : say1}</div><p>${sub}</p></div><span class="g"></span>${M.st === 'idle' ? '' : `<dl><div><dt>剩余</dt><dd class="n">${active().length} 门</dd></div><div><dt>查询</dt><dd class="n">${M.q} 次</dd></div><div><dt>提交</dt><dd class="n">${M.sub} 次</dd></div></dl>`}${watchControls()}</div>
+    return `<div class="f hero ${run ? '' : 'off'}"><div><div class="big n">${run ? (M.fly ? '…' : `<span class="cd" data-t="${M.next}"></span>`) : say1}</div><p>${sub}${snapshot}</p></div><span class="g"></span>${M.st === 'idle' ? '' : `<dl><div><dt>剩余</dt><dd class="n">${active().length} 门</dd></div><div><dt>轮次</dt><dd class="n">${M.q} 轮</dd></div><div><dt>提交</dt><dd class="n">${M.sub} 次</dd></div></dl>`}${watchControls(plan)}</div>
     ${rows}
     ${M.log.length ? `<h3 class="h3 hh">过程</h3><ol class="lgx">${M.log.map(l => `<li><span class="n mu">${hms(l.at)}</span><span class="${l.k}">${esc(l.t)}</span></li>`).join('')}</ol>` : ''}`;
   },
@@ -456,7 +462,7 @@ const OUTS = r => r.drop ? {withdrawn:['已退选','ok'], declined:['未退选',
 const sums = B => { const n = s => B.rows.filter(r => s.includes(r.st)).length; return `<div class="sm">${[['已选上',['accepted'],'ok'],['未选上',['full','declined'],'full'],['跳过',['skip'],''],['待核对',['review'],'warn'],['需处理',['todo'],'warn'],['未提交',['unsent'],'']].filter(x => x[0] !== '需处理' || n(x[1])).map(([t, s, k]) => `<div class="${n(s) ? k : ''}"><b class="n">${n(s)}</b>${t}</div>`).join('')}</div>`; };
 function monHtml() {
   const state={idle:'监控未启动',ended:'监控已结束',paused:'监控已暂停',pausing:'正在暂停',ending:'正在停止',running:'监控中'}[M.st];
-  const info=M.st==='running'?M.fly==='submit'?'等待选课回执':M.fly?'正在查询名额':'下一轮 <span class="cd" data-t="'+M.next+'"></span>':M.st==='ended'?esc(M.why):'';
+  const info=M.st==='running'?M.fly?watchProgress():'下一轮 <span class="cd" data-t="'+M.next+'"></span>':M.st==='ended'?esc(M.why):'';
   return `<i></i><b>${state}</b><span class="n">监控名单 <b>${S.watch.length}</b> 门</span>
     <span class="n">候选 <b>${S.cand.length}</b> 门</span>${calendarButton()}${live()?'<span class="n">本轮目标 '+active().length+' 门</span>':''}
     <span class="g el mu">${info}</span>`;
@@ -511,9 +517,20 @@ function vsHtml(a, b) {
   const r = [['教学班', A.sec, B.sec], ['任务号', a, b], ['教师', A.t, B.t], ['时间', s(A, day), s(B, day)], ['周次', s(A, x => fmtWeeks(x.weeks)), s(B, x => fmtWeeks(x.weeks))], ['地点', s(A, x => x.loc || '待定'), s(B, x => x.loc || '待定')], ['人数', nums(a) + (isFull(a) ? ' 已满' : ''), nums(b) + (isFull(b) ? ' 已满' : '')], ['状态', me(a), me(b)], ['监控', S.watch.includes(a) ? '在名单' : '不在', S.watch.includes(b) ? '在名单' : '不在'], ['学分', A.credits, B.credits], ['分类', A.cls, B.cls], ['方式', A.online ? '线上' : '未标注线上', B.online ? '线上' : '未标注线上']];
   return `<div class="in sc" data-s="vs"><div class="f" style="gap:6px">${`<button type="button" class="ib" data-a="vsX" aria-label="返回详情" style="margin-left:-8px">${ic('lt')}</button>`}<h2 style="font-size:19px">${A.title === B.title ? esc(A.title) : '对比'}</h2></div><table class="vs"><thead><tr><th></th><th>${esc(A.sec)}</th><th>${esc(B.sec)}</th></tr></thead><tbody>${r.map(([k, x, y]) => `<tr class="${String(x) === String(y) ? 'e' : 'd'}"><th>${k}</th><td>${esc(x)}</td><td>${esc(y)}</td></tr>`).join('')}</tbody></table></div><div class="ac">${[a, b].map(i => ps(i) === 'enrolled' ? '<span></span>' : bt(`选 ${esc(BY[i].sec)}`, ps(i) === 'needsReview' ? 'recheck' : 'enroll', 'k', {id:i})).join('')}</div>`;
 }
+function watchModes(options, dialog=false) {
+  const name=dialog?'dm':'wm', change=dialog?'dmode':'wmode', locked=!dialog&&live();
+  const unavailable=S.ctx.mode!=='normal';
+  if(unavailable&&!locked)options.mode='notify';
+  const mode=locked?M.mode:options.mode;
+  const hint=unavailable?'仅普通模式可用':'逐门直接提交，不预查人数和已选。满额或非选课时间等下一轮，选上后移出本轮目标。遇验证、警告或结果不明停止。';
+  return `<div class="op">
+    <label><input type="radio" name="${name}" id="${name}-a" data-c="${change}" value="auto"${mode==='auto'?' checked':''}${locked||unavailable?' disabled':''}><b>自动选课</b><small>${hint}</small></label>
+    <label><input type="radio" name="${name}" id="${name}-n" data-c="${change}" value="notify"${mode==='notify'?' checked':''}${locked?' disabled':''}><b>仅提醒</b><small>只查询人数，不提交。发现余量时提醒一次并结束。</small></label>
+  </div>`;
+}
 function setHtml() {
-  const on = live(), w = S.ctx.mode !== 'normal', o = S.wset; if (w) o.mode = 'notify'; const md = on ? M.mode : o.mode, iv = on ? M.iv : o.iv;
-  return `<div class="in sc" data-s="set"><h2>监控方式</h2><div class="op"><label><input type="radio" name="wm" id="wm-a" data-c="wmode" value="auto"${md === 'auto' ? ' checked' : ''}${on || w ? ' disabled' : ''}><b>自动选课</b><small>${w ? '权重模式不可用' : '有名额就直接提交，不再询问'}</small></label><label><input type="radio" name="wm" id="wm-n" data-c="wmode" value="notify"${md === 'notify' ? ' checked' : ''}${on ? ' disabled' : ''}><b>仅提醒</b><small>有名额时提醒一次，然后结束</small></label></div><div><h4>查询间隔</h4><div class="f" style="gap:8px">${[5, 30, 60, 120].map(x => `<button type="button" class="cp" ${at('iv', {v:x, why:on ? '结束后才能修改' : ''})} aria-pressed="${iv === x}">${x} 秒</button>`).join('')}</div></div>${on ? '' : `<p class="mu">重新登录后需要再次开始。</p>`}</div>`;
+  const on = live(), iv = on ? M.iv : S.wset.iv;
+  return `<div class="in sc" data-s="set"><h2>监控方式</h2>${watchModes(S.wset)}<div><h4>每轮结束后等待</h4><div class="f" style="gap:8px">${[5, 30, 60, 120].map(x => `<button type="button" class="cp" ${at('iv', {v:x, why:on ? '结束后才能修改' : ''})} aria-pressed="${iv === x}">${x} 秒</button>`).join('')}</div></div>${on ? '' : `<p class="mu">重新登录后需要再次开始。</p>`}</div>`;
 }
 
 /* ───────── 4. 弹窗、登录、演示条、动作 ───────── */
@@ -530,7 +547,6 @@ function result(op, id, r) {
   return {accepted:['ok','c','已选上',`${n} 收到成功回执`], full:['bad','x','没选上，名额已满',`${n} 可以加入监控，等待名额`], declined:['bad','x','没选上',`${n}<br>${esc(r.m)}`], actionRequired:['warn','w',r.m,`${n}<br>${r.m.includes('时间') ? dev : '请核对教务返回的提示'}`], uncertain:inn ? ['ok','c','清单内已有该课',`${n} 在清单中，但不能证明由这次请求选上`] : ['warn','u','结果待核对',`${n} 没有等到回执，核对一次仍不确定<br>不会自动重发，稍后可以再核对`], dup:['ok','c','已经选上了',`${n} 没有重复提交`], none:['off','m',r.m,`${n} 没有提交`]}[r.o];
 }
 const envNote = () => S.mode==='online' ? '<p class="wa">真实联网 · '+esc(S.ctx.term)+' · '+esc(S.ctx.cat)+'</p>' : '<p class="mu">离线演示 · 只影响模拟记录</p>';
-const modes = d => { const w = S.ctx.mode !== 'normal'; if (w) d.mode = 'notify'; return `<div class="op"><label><input type="radio" name="dm" id="dm-a" data-c="dmode" value="auto"${d.mode === 'auto' ? ' checked' : ''}${w ? ' disabled' : ''}><b>自动选课</b><small>${w ? '权重模式不可用' : '有名额就直接提交，不再询问'}</small></label><label><input type="radio" name="dm" id="dm-n" data-c="dmode" value="notify"${d.mode === 'notify' ? ' checked' : ''}><b>仅提醒</b><small>有名额时提醒一次，然后结束</small></label></div>`; };
 const DLG = {
   remove: removeDialog, calProgress: calendarDialog,
   enroll(d) {
@@ -547,7 +563,7 @@ const DLG = {
   },
   result: d => box(verdict(...result(d.op, d.id, d.r)) + '<p class="mu">监控已停止，名单还在。</p>', shut('知道了', 'k', 1)),
   chance: d => box(verdict('ok', 'e', '有名额了', `<b style="color:var(--ink)">${esc(label(d.id))}</b>　${nums(d.id)}<br>没有提交，监控已结束`), shut('关闭') + bt('选课', 'enroll', 'k', {id:d.id, f:1})),
-  watch: d => { const ok = d.ids.filter(i => !['enrolled','needsReview'].includes(ps(i))); return box(`<h2>监控 ${ok.length} 门课？</h2>${envNote()}<div>${ok.map(i => `<div class="f" style="gap:12px;padding:7px 0"><b class="g el">${esc(BY[i].title)}<small class="course-ref">${esc(BY[i].sec)} · ${i}</small></b><span class="n ${isFull(i) ? 'nf' : 'mu'}">${nums(i)}</span></div>`).join('')}</div>${modes(d)}<div class="f" style="gap:8px"><span class="mu">间隔</span>${[5, 30, 60, 120].map(x => `<button type="button" class="cp" ${at('div', {v:x})} aria-pressed="${d.iv === x}">${x} 秒</button>`).join('')}</div>`, shut() + bt('确认监控', 'watchGo', 'k', {f:1})); },
+  watch: d => { const ok = d.ids.filter(i => !['enrolled','needsReview'].includes(ps(i))); return box(`<h2>监控 ${ok.length} 门课？</h2>${envNote()}<div>${ok.map(i => `<div class="f" style="gap:12px;padding:7px 0"><b class="g el">${esc(BY[i].title)}<small class="course-ref">${esc(BY[i].sec)} · ${i}</small></b><span class="n ${isFull(i) ? 'nf' : 'mu'}">快照 ${nums(i)}</span></div>`).join('')}</div>${watchModes(d,true)}<div class="f" style="gap:8px"><span class="mu">轮次间隔</span>${[5, 30, 60, 120].map(x => `<button type="button" class="cp" ${at('div', {v:x})} aria-pressed="${d.iv === x}">${x} 秒</button>`).join('')}</div>`, shut() + bt('确认监控', 'watchGo', 'k', {f:1})); },
   batch() {
     const B = S.batch, n = s => B.rows.filter(r => s.includes(r.st)).length, V = {ready:['',''], out:['不提交','mu'], sent:['已提交','acc'], accepted:['已选上','ok'], full:['未选上','full'], declined:['未选上','full'], skip:['跳过','mu'], unsent:['未提交','mu'], review:['待核对','warn'], todo:['需处理','warn']};
     const hd = B.st === 'preview' ? `<h2>依次提交 ${n(['ready'])} 门？</h2>${envNote()}<p class="mu">${esc(B.name)}。每门只提交一次，同名课程会跳过。${live() && M.st !== 'paused' ? '会先暂停监控。' : ''}</p>` : B.st === 'run' ? `<h2>正在提交　<span class="n">${B.rows.length - n(['ready','sent'])} / ${B.rows.length}</span></h2><p class="mu">${B.stop ? '余下课程已停止，等待最后一个回执' : '已提交的不能撤回，余下的可以停止'}</p>` : `<h2>一键选课结果</h2>${sums(B)}${B.why ? `<p class="wa">${esc(B.why)}</p>` : ''}`;
@@ -656,7 +672,7 @@ const A = {
   settings:()=>quiet(settings()),
   demo:()=>{S.dlg=null; SC[S.sc][2]()}, dmore:()=>{S.more=!S.more;},
   reset:()=>quiet(command('demo',{reset:true})), compare:()=>quiet(compareDocs()),
-  release:()=>quiet(command('demo',{release:true}).then(()=>say('模拟名额已释放，下一轮查询可见'))),
+  release:()=>quiet(command('demo',{release:true}).then(()=>say('模拟名额已释放，刷新课程可查看人数'))),
   reopen:()=>location.reload(),
 };
 const CH = {

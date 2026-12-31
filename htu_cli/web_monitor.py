@@ -50,7 +50,7 @@ class Monitor:
             count = w.submissions if w else 0
             sending = None
             if self._busy:
-                # 只在 Session 已开始写入后才显示“提交中”。查重阶段仍可撤销。
+                # 只在 Session 已开始写入后才显示“提交中”。
                 session = self.desk.session
                 count = self._base_count + session.add_count - self._before
                 if session.add_count > self._before:
@@ -89,14 +89,14 @@ class Monitor:
             desk.session.check_add(key)
             if not board.eligible(key):
                 raise ClientError("有课程已选上或待核对，请更新监控目标。")
-            if seat_opportunity(row) is None:
+            if mode == "notify" and seat_opportunity(row) is None:
                 raise ClientError("有课程人数未知，请先刷新核对。")
         keys = tuple(map(key_of, rows)) if mode == "auto" else None
         if len(rows) == 1:
             return Watch(desk.catalog, rows[0], seat_opportunity, interval=interval,
-                         authorized_task=keys[0] if keys else None, monotonic=self._now)
+                         authorized_task=keys[0] if keys else None, monotonic=self._now, direct=mode == "auto")
         return GroupWatch(desk.catalog, rows, seat_opportunity, interval=interval,
-                          authorized_tasks=keys, monotonic=self._now)
+                          authorized_tasks=keys, monotonic=self._now, direct=mode == "auto")
 
     def start(self, rows, mode, interval):
         with self._lock:
@@ -105,7 +105,8 @@ class Monitor:
             self._driver = self._driver_for(rows, mode, interval)
             self._mode, self._interval = mode, interval
             self._plan = {key_of(r): r.copy() for r in rows}
-            self._targets = {k: {"id": k, "st": "active", "note": "等待首次查询"} for k in self._plan}
+            note = "等待首次提交" if mode == "auto" else "等待首次查询"
+            self._targets = {k: {"id": k, "st": "active", "note": note} for k in self._plan}
             self._state, self._why, self._chance = "running", "", None
             self._due, self._next = self._now(), _stamp()
             self._rebuild = False
@@ -203,25 +204,29 @@ class Monitor:
                 board.sync(w.selected)
             changes = w.updates
         elif w.submissions > self._base_count:
-            # 单门观察仅在明确满额时会发出提交而不带终态。
             row = result.row or self._plan[w.task]
-            changes = [(row, result.outcome or Outcome.FULL, ui.summary())]
+            changes = [(row, result.outcome or Outcome.UNKNOWN, ui.summary())]
         elif result.row:
             changes = [(result.row, None, result.message)]
         else:
             changes = []
         for row, outcome, report in changes:
             key = key_of(row)
-            for source in (board.candidates, board.watched):
-                if key in source and identity(source[key]) == identity(row):
-                    source[key].update(row)
-            self.updates.append(row.copy())
+            # 自动提交使用授权时的快照，不能用它覆盖用户后来刷新的课程数据。
+            if self._mode == "notify":
+                for source in (board.candidates, board.watched):
+                    if key in source and identity(source[key]) == identity(row):
+                        source[key].update(row)
+                self.updates.append(row.copy())
             if outcome is not None:
                 board.record(row, outcome, report)
                 self._record(row, outcome, report)
         return changes
 
     def _complete(self, result, changes, error):
+        # 同组后面的教学班选上时，前面满额的同名班也会退出队列。保留原始回执，
+        # 同时更新界面目标，避免暂停再继续时把它重新加入。
+        pending = self._driver.pending if isinstance(self._driver, GroupWatch) else None
         for row, outcome, report in changes:
             key = key_of(row)
             t = self._targets[key]
@@ -231,15 +236,17 @@ class Monitor:
                 self._note(f"{key} · {msg}", "ok" if outcome == Outcome.ACK else "warn")
             if outcome == Outcome.ACK:
                 t.update(st="done", note="已选上")
-            elif outcome not in (None, Outcome.FULL):
+            elif outcome not in (None, Outcome.FULL, Outcome.NOT_OPEN):
                 t.update(st="held", note=msg)
                 error = f"{key} · {msg}"
             elif t["st"] != "active":
                 continue
+            elif pending is not None and key not in pending:
+                t.update(st="done", note="已有记录或同名课程，已跳过")
             elif outcome == Outcome.FULL:
                 t["note"] = "提交时已满，等下一轮"
-            elif "跳过" in report:
-                t.update(st="done", note="已有记录或同名课程，已跳过")
+            elif outcome == Outcome.NOT_OPEN:
+                t["note"] = "非选课时间，等下一轮"
             else:
                 t["note"] = report
 
@@ -269,6 +276,16 @@ class Monitor:
         with self._lock:
             if not self.due():
                 return
+            # 用户可能在两轮之间手动刷新了已选。这里只读本地状态，不请求教务。
+            if self._mode == "auto" and any(t["st"] == "active" and not self.desk.board.eligible(k)
+                                            for k, t in self._targets.items()):
+                self._driver.stop()
+                try:
+                    self._restore()
+                except ClientError as exc:
+                    self._finish(str(exc))
+                if not self.running:
+                    return
             self._busy = True
             self.updates = []
             w = self._driver

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from htu_cli.course_demo import CourseSchool
 from htu_cli.transport import ADD, DROP, PUBLIC, ClientError
+from htu_cli.watch import _Consent
 from htu_cli.web_runtime import Runtime
 from tests import OfflineCase
 
@@ -96,9 +97,13 @@ class RuntimeTests(OfflineCase):
         v = self.login()
         times, third_round = [], Event()
         original = self.rt.desk.session._exchange
+        posts = []
 
         def observe(req):
-            if req.selector == PUBLIC + "kxkc":
+            if req.get_method() == "POST":
+                posts.append(req.selector)
+            # 第一轮提交三门，之后两轮仅提交仍未选上的两门。
+            if req.selector == ADD and len(posts) in (1, 4, 6):
                 times.append(time.monotonic())
                 if len(times) == 3:
                     third_round.set()
@@ -114,9 +119,11 @@ class RuntimeTests(OfflineCase):
         self.assertEqual(state["epoch"], previous["epoch"])
         self.assertEqual(state["monitor"]["st"], "running")
         self.assertEqual(state["monitor"]["q"], 3)
-        self.assertEqual(state["monitor"]["sub"], 1)
+        self.assertEqual(state["monitor"]["sub"], 7)
+        self.assertEqual(posts, [ADD] * 7)
         self.assertEqual(state["view"]["personal"]["T-301"], "enrolled")
-        self.assertEqual(state["view"]["receipts"][0]["id"], "T-301")
+        self.assertEqual([r["id"] for r in reversed(state["view"]["receipts"])],
+                         ["T-301"] + ["T-302", "T-312"] * 3)
         self.assertEqual([x["st"] for x in state["monitor"]["tg"]], ["done", "active", "active"])
         self.assertTrue(all(b - a >= 5 for a, b in zip(times, times[1:])))
         self.run_op("pause")
@@ -126,7 +133,7 @@ class RuntimeTests(OfflineCase):
         self.run_op("end")
         self.assertEqual(self.rt.state()["monitor"]["st"], "ended")
         self.assertFalse(self.rt.monitor.due())
-        self.assertEqual(self.school.writes, 1)
+        self.assertEqual(self.school.writes, 7)
 
     def test_close_stops_scheduler_and_invalidates_session(self):
         self.login()
@@ -452,36 +459,33 @@ class RuntimeTests(OfflineCase):
         self.assertEqual(self.rt.state()["monitor"]["st"], "paused")
         self.assertEqual((self.school.writes, self.school.drops), (1, 1))
 
-    def test_remove_while_checking_duplicates_cancels_before_pending_submission(self):
+    def test_remove_before_direct_submission_revokes_pending_authorization(self):
         self.login()
         for op in ("toggle", "candidate"):
             with self.subTest(op=op):
                 self.run_op("demo", reset=True)
                 desk, monitor = self.rt.desk, self.rt.monitor
                 entered, release, revoked = Event(), Event(), Event()
-                send, remove = desk.session._exchange, monitor.remove
+                confirm, remove = _Consent.confirm_enrollment, monitor.remove
 
-                def wait_for_user(req):
-                    if req.selector == PUBLIC + "yxkc":
-                        entered.set()
-                        self.assertTrue(release.wait(4))
-                    return send(req)
+                def wait_for_user(consent, task):
+                    entered.set()
+                    self.assertTrue(release.wait(4))
+                    return confirm(consent, task)
 
                 def remove_target(key):
                     remove(key)
                     revoked.set()
 
-                desk.session._exchange = wait_for_user
                 watch = self.rt.state()["view"]["watch"]
-                with patch.object(monitor, "due", return_value=False):
-                    self.run_op("start", mode="auto", interval=5, **self.targets(*watch))
-                self.rt.wake.set()
-                with (patch.object(monitor, "remove", side_effect=remove_target),
+                with (patch.object(_Consent, "confirm_enrollment", wait_for_user),
+                      patch.object(monitor, "remove", side_effect=remove_target),
                       ThreadPoolExecutor(max_workers=1) as pool):
                     try:
+                        self.run_op("start", mode="auto", interval=5, **self.targets(*watch))
                         self.assertTrue(entered.wait(2))
                         job = pool.submit(self.run_op, op, id="T-301")
-                        # 此时查重仍未返回。取消授权不能等到监控线程释放串行锁。
+                        # 此时已进入提交流程，取消授权不能等到监控线程释放串行锁。
                         self.assertTrue(revoked.wait(2))
                     finally:
                         release.set()

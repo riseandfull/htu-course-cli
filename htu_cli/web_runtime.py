@@ -20,7 +20,7 @@ from .web_views import calendar_view, context, course, index_rows, list_view, mi
 
 
 _LABELS = {"login": "登录", "query": "查询课程", "mine": "读取已选清单", "refresh": "读取选课状态", "doc": "教学日历",
-           "add": "选课", "drop": "退选", "batch": "批量选课", "watch": "监控查询"}
+           "add": "选课", "drop": "退选", "batch": "批量选课", "watch": "监控轮次"}
 _WRITE = ("add", "drop", "batch")
 _PERSONAL = {"未核对": "unchecked", "未选上": "notEnrolled", "已选上": "enrolled", "待核对": "needsReview"}
 
@@ -588,7 +588,7 @@ class Runtime:
             if op == "remove":
                 if a.get("epoch") != self.epoch or not self.desk or not self.desk.ready:
                     raise ClientError("请先登录后核对名单。")
-                # 监控可能占用串行通道查重。先中断这批目标的后续提交，等本轮返回再保存名单。
+                # 监控可能还在等待回执。先中断这批目标的后续提交，等本轮返回再保存名单。
                 keys = self.desk.board.removal_keys(a.get("scope"), a.get("ids"))
                 self.monitor.remove_many(keys)
             self.serial_number += 1

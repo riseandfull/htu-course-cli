@@ -161,10 +161,12 @@ const Traffic=(()=>{
       block('请求头',fields(d.requestHeaders))+'<p class="mu">仅保留允许展示的字段，登录凭据和验证信息已省略。</p>';
     if(part==='response')return result+block('响应预览',note+(d.preview?'<pre>'+esc(d.preview)+'</pre>':''))+
       block('响应头',fields(d.responseHeaders));
-    if(part==='timing')return block('请求耗时',fields({'开始时间':clock(d.at),'等待响应头':elapsed(d.waitMs),
+    if(part==='timing')return block('请求耗时',fields({'开始时间':clock(d.at),
+      'HTTPS 连接':d.httpsReused===true?'复用':d.httpsReused===false?'新建':'未知',
+      '连接准备':elapsed(d.connectMs),'等待响应头':elapsed(d.waitMs),
       '读取正文':elapsed(d.downloadMs),'总用时':elapsed(d.ms)}))+
       block('本次超时设置',fields({'连接':d.connectTimeout+' 秒','读取':d.readTimeout+' 秒'}))+
-      '<p class="mu">未采集的阶段显示为 —，等待响应头包含建立连接的时间。</p>';
+      '<p class="mu">等待响应头已包含连接准备耗时。新建连接时包括加载信任根、TCP 建连和 TLS 握手，复用时记为 0 ms。未采集的耗时显示为 —。</p>';
     return result+fields({'HTTP 状态':http(d),'业务码':d.code,'响应类型':d.type,'请求正文':bytes(d.requestBytes),
       '响应正文':bytes(d.bytes),'总用时':elapsed(d.ms)})+note+
       (d.preview?block('响应预览','<pre>'+esc(d.preview)+'</pre>'):'');

@@ -104,10 +104,12 @@ class BoardWindowTests(WindowCase):
         self.mark("M005", "M015")
         app.switch("candidates")
         app._show_group("监控")
+        self.site.trace.clear()
         with patch("htu_cli.desktop_watch.configure", return_value=(5, ("M005", "M015"))):
             app.start_group()
             self.settle()
         self.assertEqual(app.watch.polls, 1)
+        self.assertEqual(self.site.trace, [("POST", ADD)] * 2)
         app.switch("selected")
         self.settle()
         self.select("M006")
@@ -134,15 +136,15 @@ class BoardWindowTests(WindowCase):
         app.resume_watch()
         self.settle()
         self.assertEqual(list(app.watch.pending), ["M015"])
-        self.assertEqual(self.site.writes, 1)
+        self.assertEqual(self.site.writes, 6)
         self.assertEqual(app.desk.board.state("M005"), "已选上")
         self.assertEqual(len(app.desk.board.watched), 2)
-        self.assertEqual(len(app.desk.board.receipts), 1)
+        self.assertEqual(len(app.desk.board.receipts), 6)
         app.stop_watch()
         self.assertIsNone(app.watch)
         self.assertIsNone(app.paused_watch)
 
-    def test_pause_during_inflight_read_defers_drop_until_read_returns(self):
+    def test_pause_during_inflight_submission_defers_drop_until_reply(self):
         app = self.login()
         self.mark("M005", "M015")
         app.switch("candidates")
@@ -156,7 +158,7 @@ class BoardWindowTests(WindowCase):
         started, release = Event(), Event()
         exchange = app.desk.session._exchange
         def blocked(req):
-            if req.selector == PUBLIC + "kxkc":
+            if req.selector == ADD:
                 started.set()
                 release.wait(3)
             return exchange(req)
@@ -175,6 +177,7 @@ class BoardWindowTests(WindowCase):
                 release.set()
             self.settle()
             self.assertEqual(self.site.drops, 1)
+            self.assertEqual(self.site.writes, 3)
             self.assertEqual(ask.call_count, 1)
             self.assertIsNone(app.watch_timer)
             self.assertIsNotNone(app.paused_watch)

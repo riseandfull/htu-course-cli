@@ -97,6 +97,45 @@ class NetworkEventTests(OfflineCase):
         self.assertNotIn(marker, json.dumps(self.events))
         self.assertEqual(exchange.call_count, 4)
 
+    def test_connection_timing_in_detail_and_sanitized_end_event(self):
+        def exchange(req):
+            req.https_reused = bool(req.data)
+            req.connect_ms = 0 if req.https_reused else 18.25
+            if req.https_reused:
+                raise ConnectionResetError
+            return _json({"code": 0})
+
+        session = self.traced(exchange)
+        session.read_public("config", {})
+        with self.assertRaises(UncertainWrite):
+            session._add_once("M001", "示例", "-1")
+        for key, event, reused, ms in ((1, "response", False, 18.25), (2, "error", True, 0)):
+            start, end = self.events[2 * key - 2:2 * key]
+            self.assertNotIn("httpsReused", start[1])
+            self.assertNotIn("connectMs", start[1])
+            self.assertEqual(end[0], event)
+            for record in (session.network.read({"id": key}), end[1]):
+                self.assertIs(record["httpsReused"], reused)
+                self.assertEqual(record["connectMs"], ms)
+
+    def test_unmeasured_or_invalid_connection_metadata_is_unknown(self):
+        marker = secrets.token_hex(12)
+        pairs = iter([None, (marker, marker), (1, False), (0, -1), ({}, float("nan")), ([], float("inf"))])
+
+        def exchange(req):
+            fields = next(pairs)
+            if fields is not None:
+                req.https_reused, req.connect_ms = fields
+            return _json({"code": 0})
+
+        session = self.traced(exchange)
+        for key in range(1, 7):
+            session.read_public("config", {})
+            for record in (session.network.read({"id": key}), self.events[-1][1]):
+                self.assertIsNone(record["httpsReused"])
+                self.assertIsNone(record["connectMs"])
+                self.assertNotIn(marker, json.dumps(record, allow_nan=False))
+
     def test_calendar_handover_and_concurrent_activity(self):
         started, release = Event(), Event()
         background = DetailRequest()

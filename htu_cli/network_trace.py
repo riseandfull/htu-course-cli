@@ -85,7 +85,8 @@ def _request(session, request):
         url=ORIGIN + path + ("?" + urlencode(args) if args else ""), query=args, form=form,
         requestHeaders=headers, requestBytes=len(request.data or b""),
         connectTimeout=request.connect_timeout, readTimeout=request.read_timeout,
-        responseHeaders={}, preview="", note="", waitMs=None, downloadMs=None,
+        responseHeaders={}, preview="", note="", httpsReused=None, connectMs=None,
+        waitMs=None, downloadMs=None,
         status=None, ms=None, bytes=None, code=None, pending=True, type="", error="",
     )
 
@@ -240,7 +241,8 @@ def _shareable(event, item, record):
                       type=item["type"], error=item["error"], bytes=item["bytes"],
                       bodyKind="error" if event == "error" else record.get("_bodyKind", "unrecognized"),
                       rowCount=record.get("_rowCount"), total=record.get("_total"))
-        for key in ("ms", "waitMs", "downloadMs"):
+        fields["httpsReused"] = record["httpsReused"] if type(record["httpsReused"]) is bool else None
+        for key in ("ms", "connectMs", "waitMs", "downloadMs"):
             fields[key] = _number(record[key], 0, 86_400_000)
     return fields
 
@@ -371,8 +373,10 @@ class NetworkTrace:
             return reply
         finally:
             result.setdefault("ms", round((time.perf_counter() - started) * 1000, 2))
-            result.update(pending=False, waitMs=getattr(request, "wait_ms", None),
-                          downloadMs=getattr(request, "download_ms", None))
+            reused = getattr(request, "https_reused", None)
+            result.update(pending=False, httpsReused=reused if type(reused) is bool else None)
+            for field, attr in (("connectMs", "connect_ms"), ("waitMs", "wait_ms"), ("downloadMs", "download_ms")):
+                result[field] = _number(getattr(request, attr, None), 0, 86_400_000)
             self._finish(key, record, result)
 
     def clear(self):

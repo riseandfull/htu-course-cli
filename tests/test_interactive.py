@@ -164,20 +164,23 @@ class MenuTests(OfflineCase):
             self.play(keys)
             self.assertEqual(self.reads, len(keys))
             self.assertEqual(self.site.writes, int(answer in ("y", "Y")))
-            self.assertIn("每 5 秒查一次", self.output)
-            self.assertIn("名额已满时继续监控", self.output)
+            self.assertIn("每轮不查人数和已选", self.output)
+            self.assertIn("非选课时间或名额已满时，等待 5 秒后继续提交", self.output)
             self.assertNotIn("自动选课一次", self.output)
 
-    def test_watch_rechecks_after_explicit_full_response_with_one_authorization(self):
+    def test_watch_submits_directly_through_early_and_full_with_one_authorization(self):
         elapsed = 0
 
         def simulate_wait(seconds):
             nonlocal elapsed
-            self.assertEqual((seconds, elapsed), (5, 0))
+            self.assertEqual(seconds, 5)
+            self.assertLess(elapsed, 10)
             elapsed += seconds
 
         def intercept(site, path):
             if path == ADD and self.events.count(ADD) == 1:
+                return _json({"code": -1, "data": False, "message": "当前不在选课时间内。"})
+            if path == ADD and self.events.count(ADD) == 2:
                 return _json({"code": -1, "data": False, "message": "该教学班名额已满"})
 
         def simulated_watch(*args, **kwargs):
@@ -190,19 +193,23 @@ class MenuTests(OfflineCase):
             self.play(keys, intercept=intercept)
         self.assertEqual(self.reads, len(keys))
         self.assertEqual(self.code, 0)
-        self.assertEqual(elapsed, 5)
-        self.assertEqual(self.events[-6:], [PUBLIC + "kxkc", PUBLIC + "yxkc", ADD] * 2)
+        self.assertEqual(elapsed, 10)
+        self.assertEqual(self.events[-3:], [ADD] * 3)
+        self.assertEqual(self.events.count(PUBLIC + "kxkc"), 1)
+        self.assertNotIn(PUBLIC + "yxkc", self.events)
         self.assertEqual(self.events.count(PUBLIC + "config"), 1)
         self.assertEqual(self.site.writes, 1)
         self.assertIn("该教学班名额已满", self.output)
-        self.assertIn("查询 2 次 · 提交 2 次", self.output)
+        self.assertIn("当前不在选课时间内。", self.output)
+        self.assertIn("第 3 轮 · 提交 3 次", self.output)
 
     def test_auto_watch_halts_on_warning_verification_or_unknown_result(self):
         for case in ("warning", "captcha", "negative", "timeout-unknown", "timeout-present"):
             with patch("htu_cli.interactive.time.sleep", side_effect=AssertionError("应立即结束监控")):
                 self.play([*PICK, "w", "@1", "5", "", "Y", "0"], case=case)
             self.assertEqual(self.events.count(ADD), 1)
-            self.assertEqual(self.events.count(PUBLIC + "kxkc"), 2)
+            self.assertEqual(self.events.count(PUBLIC + "kxkc"), 1)
+            self.assertEqual(self.events.count(PUBLIC + "yxkc"), int(case.startswith("timeout")))
             self.assertEqual(self.code, 3 if case.startswith("timeout") else 1)
 
     def test_watch_rejects_too_short_or_malformed_interval_before_authorization(self):
@@ -217,7 +224,9 @@ class MenuTests(OfflineCase):
             self.play(["2", "日历待核对", "5", "#1", "w", "@1", "", "", "Y", "0"])
         sleep.assert_called_once_with(5)
         self.assertIn("已停止监控", self.output)
-        self.assertEqual(self.site.writes, 0)
+        self.assertEqual(self.site.writes, 1)
+        self.assertEqual(self.events[-1], ADD)
+        self.assertNotIn(PUBLIC + "yxkc", self.events)
 
     def test_aliases_and_cookie_flow(self):
         for args in (["mock", "interactive"], ["interactive", "--mock"],

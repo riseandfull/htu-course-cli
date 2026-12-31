@@ -3,6 +3,7 @@
 import json
 from urllib.parse import parse_qs, urlsplit
 
+from .courses import seat_opportunity
 from .demo import MockSchool, response
 from .transport import ADD, DROP, CARDS, ENTRY, HOME, LOGIN, PUBLIC, ClientError
 
@@ -153,12 +154,15 @@ class CourseSchool(MockSchool):
                 # 真实记录只知道超过 120 秒。150 秒仅为可复现的模拟值。
                 self._wait(request, 150)
             task = fields["kcrwdm"][0]
+            target = next(row for row in self.rows if row["kcrwdm"] == task)
             if self.case == "ok" and task == self._release_row["kcrwdm"]:
                 self._release_row["jxbrs"] = "60"
                 if not self._release_missed:
                     self._release_missed = True
                     return _json({"code": -1, "data": False, "message": "该教学班名额已满"})
-            self.chosen.append(next(row for row in self.rows if row["kcrwdm"] == task))
+            elif self.case == "ok" and seat_opportunity(target) is False:
+                return _json({"code": -1, "message": "该教学班名额已满"})
+            self.chosen.append(target)
             if self.case == "timeout-present":
                 self.seconds += request.read_timeout
                 raise TimeoutError

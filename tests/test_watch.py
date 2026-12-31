@@ -42,6 +42,12 @@ class WatchTests(OfflineCase):
                      interval=interval, authorized_task=self.task if auto else None,
                      clock=lambda: self.now, monotonic=lambda: self.elapsed)
 
+    def test_direct_requires_explicit_authorization(self):
+        with self.assertRaisesRegex(ClientError, "授权"):
+            Watch(self.catalog, self.target, seat_opportunity, direct=True)
+        self.assertFalse(self.inputs)
+        self.assertFalse(self.catalog.details.monitoring)
+
     def advance(self, seconds):
         self.now += timedelta(seconds=seconds)
         self.elapsed += seconds

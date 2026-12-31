@@ -29,9 +29,9 @@ class RemoveTests(OfflineCase):
         courses = {c["id"]: c for c in self.before["courses"]}
         return dict(ids=ids, confirm=[[courses[i][k] for k in ("id", "title", "sid", "sec")] for i in ids])
 
-    def plan(self):
+    def plan(self, mode="auto"):
         with patch.object(self.mon, "due", return_value=False):
-            self.send("start", mode="auto", interval=5, **self.targets(self.before["watch"]))
+            self.send("start", mode=mode, interval=5, **self.targets(self.before["watch"]))
 
     def test_unwatch_many_preserves_candidates_and_persists_empty_list(self):
         with patch.object(self.cache, "save_watched", wraps=self.cache.save_watched) as save:
@@ -128,7 +128,7 @@ class RemoveTests(OfflineCase):
             self.assertFalse(self.school.trace)
 
     def test_remove_during_lookup_or_inflight_write(self):
-        for path, expected in ((PUBLIC + "yxkc", 0), (ADD, 1)):
+        for mode, path, expected in (("notify", PUBLIC + "kxkc", 0), ("auto", ADD, 1)):
             with self.subTest(path=path):
                 self.send("demo", reset=True)
                 self.mon = self.rt.monitor
@@ -149,7 +149,7 @@ class RemoveTests(OfflineCase):
                 with (patch.object(desk.session, "_exchange", side_effect=block),
                       patch.object(self.mon, "remove_many", side_effect=revoke),
                       ThreadPoolExecutor(max_workers=1) as pool):
-                    self.plan()
+                    self.plan(mode)
                     self.rt.wake.set()
                     try:
                         self.assertTrue(entered.wait(2))

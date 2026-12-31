@@ -2,6 +2,7 @@
 
 import http.client
 import re
+import select
 import socket
 import ssl
 import time
@@ -32,6 +33,7 @@ WRITES = {ADD: "选课", DROP: "退选"}
 JSON_READS = (PUBLIC + "config", PUBLIC + "kxkc", PUBLIC + "yxkc")
 HTML_READS = (CARDS + "jxrl",)
 DETAIL_LIMIT = 2
+HTTPS_IDLE_SECONDS = 60
 MAX_BODY = 2 * 1024 * 1024
 BACKOFF = (0.5, 1.0)
 _LOGIN_FIELDS = re.compile(rb"""<input\b[^>]*?\sname\s*=\s*["']?(account|pwd|verifycode)(?=["'\s/>])""", re.I)
@@ -102,6 +104,7 @@ class PortalRequest(Request):
     def __init__(self, path: str, data: bytes | None, timeouts: Timeouts):
         super().__init__(ORIGIN + path, data=data)
         self.detail: DetailRequest | None = None
+        self.pool: _HTTPSPool | None = None
         # 卡片由教务桌面打开，选课接口由公共任选页发起。只发送固定同站来源。
         endpoint = path.partition("?")[0]
         xhr = endpoint in JSON_READS or endpoint in HTML_READS or endpoint in WRITES
@@ -187,19 +190,84 @@ def _attach_cookies(jar: CookieJar, request: PortalRequest) -> bool:
     return found
 
 
-def https_exchange(request: PortalRequest) -> Reply:
-    """仅由显式启用联网的入口调用。无自动跳转、代理、重试或落盘。"""
-    started = time.perf_counter()
+class _HTTPSPool:
+    """只属于一个 Session 和固定教务主机。每条连接同时只借给一个请求。"""
+
+    def __init__(self):
+        self._idle: list[tuple[float, http.client.HTTPSConnection]] = []
+        self._lock = Lock()
+        self._closed = False
+
+    def take(self):
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise ClientError("会话已停止，不再发送请求。")
+                if not self._idle:
+                    return None
+                expiry, conn = self._idle.pop()
+            sock = conn.sock
+            if sock is not None and time.monotonic() < expiry:
+                try:
+                    # 空闲连接此时不应有可读响应。对端已关闭或仍有数据时，在发新请求前换连接。
+                    readable, _, errors = select.select([sock], [], [sock], 0)
+                    if not readable and not errors:
+                        return conn
+                except (OSError, ValueError):
+                    pass
+            conn.close()
+
+    def release(self, conn, expiry):
+        with self._lock:
+            if not self._closed and len(self._idle) < DETAIL_LIMIT:
+                self._idle.append((expiry, conn))
+                return
+        conn.close()
+
+    def close(self):
+        # 退出不等在途响应，借出的连接由各自线程在 finally 中关闭。
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for _, conn in idle:
+            conn.close()
+
+
+def _idle_limit(headers):
+    # 服务器若声明了更短的保活时间，提前一秒停用该连接。
+    hint = re.search(r"(?:^|,)\s*timeout\s*=\s*(\d{1,9})\b", headers.get("Keep-Alive", ""), re.I)
+    return min(HTTPS_IDLE_SECONDS, max(0, int(hint[1]) - 1)) if hint else HTTPS_IDLE_SECONDS
+
+
+def _new_https(timeout):
     # 明确加载系统信任根，不读取 SSLKEYLOGFILE 等调试配置。
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_default_certs()
-    connection = http.client.HTTPSConnection(HOST, timeout=request.connect_timeout, context=context)
+    return http.client.HTTPSConnection(HOST, timeout=timeout, context=context)
+
+
+def https_exchange(request: PortalRequest) -> Reply:
+    """每次仅发送一次。完整读完且服务器允许时归还连接，任何收发异常都丢弃连接。"""
+    started = time.perf_counter()
+    pool = request.pool
+    connection = pool.take() if pool is not None else None
+    request.https_reused = connection is not None
+    if connection is None:
+        connection = _new_https(request.connect_timeout)
     detail = request.detail
+    expiry = None
     try:
         if detail is not None:
             detail.check()
-            # 建连期间取消时不再发送 GET。先保留套接字引用，兼容响应头要求关闭连接的情形。
+        if request.https_reused:
+            # 前一请求可能为慢速选课。发送前先恢复连接超时，发完再改成本次读取超时。
+            connection.sock.settimeout(request.connect_timeout)
+            request.connect_ms = 0
+        else:
             connection.connect()
+            request.connect_ms = round((time.perf_counter() - started) * 1000, 2)
+        if detail is not None:
+            # 建连期间取消时不再发送 GET。保留套接字引用，兼容响应头要求关闭连接的情形。
             detail.bind(connection.sock)
         connection.request(
             request.get_method(), request.selector, body=request.data,
@@ -217,11 +285,21 @@ def https_exchange(request: PortalRequest) -> Reply:
                 raise ClientError("响应超过 2 MiB，已停止处理。")
             if response.length:
                 raise http.client.IncompleteRead(body)
-            return Reply(response.status, response.headers, body)
+            reply = Reply(response.status, response.headers, body)
+            reusable = (pool is not None and connection.sock is not None
+                        and response.will_close is False and 200 <= response.status < 400)
+        if reusable:
+            limit = _idle_limit(reply.headers)
+            if limit:
+                expiry = time.monotonic() + limit
+        return reply
     finally:
         if detail is not None:
             detail.unbind()
-        connection.close()
+        if expiry is not None and (detail is None or not detail.stopped.is_set()):
+            pool.release(connection, expiry)
+        else:
+            connection.close()
 
 
 def _read_cookie_header(raw: str) -> list[tuple[str, str]]:
@@ -256,8 +334,9 @@ def _read_cookie_header(raw: str) -> list[tuple[str, str]]:
 
 class Session:
     def __init__(self, exchange: Callable[[PortalRequest], Reply], sleep=time.sleep, *,
-                 timeouts=Timeouts(), monotonic=time.monotonic):
+                 timeouts=Timeouts(), monotonic=time.monotonic, reuse_https=True):
         self._exchange = exchange
+        self._pool = _HTTPSPool() if reuse_https else None
         self._sleep = sleep
         self.timeouts = timeouts
         self.monotonic = monotonic
@@ -354,6 +433,8 @@ class Session:
         # 上层即使捕获了错误（例如对账失败），也不能恢复该次会话的请求。
         with self._cookie_lock:
             self._halted = True
+        if self._pool is not None:
+            self._pool.close()
         if write_unknown:
             raise UncertainWrite(message) from None
         raise ClientError(message) from None
@@ -416,6 +497,8 @@ class Session:
             self._write_states.clear()
             if self.network is not None:
                 self.network.clear()
+        if self._pool is not None:
+            self._pool.close()
 
     def get(self, path: str) -> Reply:
         if path not in (HOME, ENTRY, WELCOME, CARDS) and not re.fullmatch(r"/yzm\?d=[0-9]+", path):
@@ -462,7 +545,7 @@ class Session:
         if detail is None or data is not None or path.partition("?")[0] not in HTML_READS:
             with self._exclusive():
                 return self._request_locked(path, data)
-        # 资料 GET 各用独立 HTTPS 连接，排队期间仍可取消，不会干扰选退课。
+        # 并行资料 GET 各自独占一条连接，排队期间仍可取消，不会干扰选退课。
         with self._channels:
             while self._exclusive_count or self._reading >= DETAIL_LIMIT:
                 detail.check()
@@ -500,6 +583,7 @@ class Session:
         for attempt in range(len(delays) + 1):
             request = PortalRequest(path, data, self.timeouts)
             request.detail = detail
+            request.pool = self._pool
             with self._cookie_lock:
                 if self._halted:
                     raise ClientError("会话已停止，不再发送请求。")

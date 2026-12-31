@@ -40,40 +40,117 @@ class WebMonitorTests(OfflineCase):
             self.mon.start(self.site.rows[:1], "auto", 5)
         r = self.rows(1)[0]
         for rows, mode, iv in (([r], "auto", 4), ([r], "bad", 5), ([], "auto", 5), ([r, r], "auto", 5),
-                               ([dict(r, jxbdm="另一班")], "auto", 5), ([dict(r, pkrs=None)], "auto", 5)):
+                               ([dict(r, jxbdm="另一班")], "auto", 5), ([dict(r, pkrs=None)], "notify", 5)):
             with self.assertRaises(ClientError):
                 self.mon.start(rows, mode, iv)
         self.assertFalse(self.mon.due())
         self.assertFalse(self.site.trace)
         self.assertFalse(self.desk.catalog.details.monitoring)
 
-    def test_one_target_keeps_querying_past_lost_opportunity_without_page(self):
-        self.mon.start(self.rows(10), "auto", 5)
+    def test_first_and_later_rounds_only_submit_until_accepted(self):
+        row = self.rows(10)[0]
+        row["pkrs"] = None
+        self.site.case = "closed"
+        self.mon.start([row], "auto", 5)
         self.assertTrue(self.mon.due())
         self.assertTrue(self.desk.catalog.details.monitoring)
         self.mon.tick()
+        self.assertEqual(self.record.call_args.args[1], Outcome.NOT_OPEN)
+        self.assertIn("当前不在选课时间内。", self.record.call_args.args[2])
+        self.assertIn("非选课时间", self.mon.snapshot()["tg"][0]["note"])
+        self.assertTrue(self.mon.running)
         self.clock += 4
         self.mon.tick()
         self.assertFalse(self.mon.due())
-        self.assertEqual(len(self.site.trace), 1)
+        self.assertEqual(self.site.trace, [("POST", ADD)])
+        self.site.case = "ok"
+        self.board.candidates["M010"]["jxbrs"] = "57"
         self.clock += 1
         self.mon.tick()
-        self.assertEqual(self.mon.updates[0]["jxbrs"], "59")
-        self.assertEqual(self.board.candidates["M010"]["jxbrs"], "59")
+        self.assertFalse(self.mon.updates)
+        self.assertEqual(self.board.candidates["M010"]["jxbrs"], "57")
         self.assertEqual(self.record.call_args.args[1], Outcome.FULL)
         self.clock += 86400
         self.mon.tick()
         state = self.mon.snapshot()
-        self.assertEqual((state["q"], state["sub"], state["st"]), (3, 2, "ended"))
+        self.assertEqual((state["q"], state["sub"], state["st"]), (3, 3, "ended"))
+        self.assertEqual(self.site.trace, [("POST", ADD)] * 3)
         self.assertEqual(state["tg"][0]["st"], "done")
         self.assertEqual(self.board.state("M010"), "已选上")
         self.assertFalse(self.desk.catalog.details.monitoring)
-        self.assertEqual(len(self.board.receipts), 2)
-        self.assertEqual(self.record.call_count, 2)
+        self.assertEqual(len(self.board.receipts), 3)
+        self.assertEqual(self.record.call_count, 3)
         self.assertEqual(self.record.call_args.args[1], Outcome.ACK)
         self.assertFalse(self.mon.due())
 
+    def test_closed_group_keeps_exact_targets_until_manually_stopped(self):
+        self.site.case = "closed"
+        self.mon.start(self.rows(1, 5), "auto", 7)
+        for _ in range(6):
+            self.mon.tick()
+            self.assertTrue(self.mon.running)
+            self.assertEqual([x["st"] for x in self.mon.snapshot()["tg"]], ["active"] * 2)
+            self.clock += 7
+        self.mon.end()
+        self.clock += 86400
+        self.mon.tick()
+        self.assertEqual(self.mon.snapshot()["st"], "ended")
+        self.assertEqual(self.site.trace, [("POST", ADD)] * 12)
+        self.assertEqual([(call.args[0]["kcrwdm"], call.args[1]) for call in self.record.call_args_list],
+                         [("M001", Outcome.NOT_OPEN), ("M005", Outcome.NOT_OPEN)] * 6)
+
+    def test_opening_time_messages_require_clear_refusal_without_a_warning(self):
+        self.mon.start(self.rows(1), "auto", 5)
+        responses = ["非选课时间", "当前非选课时间！", "尚未到选课时间", "现在不是选课时间，不能选课。",
+                     "选课尚未开始", "选课失败：当前不在选课时间段内！"]
+        self.desk.session._exchange = Mock(side_effect=[
+            _json({"code": -1, "message": m, "data": False}) for m in responses])
+        for _ in responses:
+            self.mon.tick()
+            self.assertEqual(self.record.call_args.args[1], Outcome.NOT_OPEN)
+            self.assertTrue(self.mon.running)
+            self.clock += 5
+        self.mon.end()
+        for reply in ({"code": -412, "message": "非选课时间"},
+                      {"code": -1, "message": "非选课时间", "data": {}},
+                      {"code": -1, "message": "非选课时间，请确认是否继续"},
+                      {"code": -1, "message": "非选课时间，访问过于频繁"}):
+            with self.subTest(reply=reply):
+                self.desk.session._exchange = Mock(return_value=_json(reply))
+                self.mon.start(self.rows(1), "auto", 5)
+                self.mon.tick()
+                self.assertFalse(self.mon.running)
+                self.clock += 30
+                self.mon.tick()
+                self.desk.session._exchange.assert_called_once()
+                self.assertEqual(self.record.call_args.args[1], Outcome.STOPPED)
+
+    def test_manually_updated_selected_list_retires_target_without_another_write(self):
+        self.site.case = "closed"
+        self.mon.start(self.rows(1), "auto", 5)
+        self.mon.tick()
+        self.board.sync([self.site.rows[0]])
+        self.clock += 5
+        self.mon.tick()
+        self.assertEqual(self.site.trace, [("POST", ADD)])
+        self.assertEqual(self.mon.snapshot()["tg"][0]["st"], "done")
+        self.assertFalse(self.mon.running)
+
+    def test_group_does_not_resume_full_section_after_same_name_was_accepted(self):
+        self.site.rows[4]["kcmc"] = self.site.rows[0]["kcmc"]
+        self.mon.start(self.rows(5, 1, 15), "auto", 5)
+        self.mon.tick()
+        self.assertEqual([x["st"] for x in self.mon.snapshot()["tg"]], ["done", "done", "active"])
+        self.mon.pause()
+        self.mon.resume()
+        self.clock += 5
+        self.mon.tick()
+        self.assertEqual([call.args[0]["kcrwdm"] for call in self.record.call_args_list],
+                         ["M005", "M001", "M015", "M015"])
+        self.assertEqual(self.record.call_args_list[0].args[1], Outcome.FULL)
+
     def test_paused_plan_never_expands_without_explicit_start(self):
+        self.board.sync(self.site.chosen)
         self.mon.start(self.rows(1, 5, 15), "auto", 5)
         self.mon.tick()
         state = self.mon.snapshot()
@@ -86,24 +163,25 @@ class WebMonitorTests(OfflineCase):
         self.mon.tick()
         self.assertEqual(self.mon.snapshot()["st"], "paused")
         self.assertFalse(self.desk.catalog.details.monitoring)
-        self.assertEqual(self.site.writes, 1)
+        self.assertEqual(self.site.writes, 3)
         self.mon.remove("M015")
         self.mon.resume()
         self.site.rows[4]["jxbrs"] = "50"
         self.site.rows[14]["jxbrs"] = "50"
         self.mon.tick()
         state = self.mon.snapshot()
-        self.assertEqual((state["q"], state["sub"], state["st"]), (2, 2, "ended"))
+        self.assertEqual((state["q"], state["sub"], state["st"]), (2, 4, "ended"))
+        self.assertEqual(self.site.trace, [("POST", ADD)] * 4)
         self.assertEqual([x["st"] for x in state["tg"]], ["done", "done", "held"])
         self.assertEqual([r["kcrwdm"] for r in self.site.chosen], ["M006", "M001", "M005"])
         self.assertEqual(self.board.state("M006"), "已选上")
 
     def test_stop_during_read_cancels_authorization_without_blocking(self):
-        self.mon.start(self.rows(1), "auto", 20)
+        self.mon.start(self.rows(1), "notify", 20)
         entered, release = Event(), Event()
 
         def exchange(req):
-            if req.selector == PUBLIC + "yxkc":
+            if req.selector.startswith(PUBLIC + "kxkc"):
                 entered.set()
                 self.assertTrue(release.wait(3))
             return self.site(req)
@@ -232,7 +310,7 @@ class WebMonitorTests(OfflineCase):
         self.clock += 86400
         self.mon.tick()
         self.assertEqual(self.site.writes, 1)
-        self.assertEqual(self.site.trace.count(("POST", PUBLIC + "yxkc")), 2)
+        self.assertEqual(self.site.trace, [("POST", ADD), ("POST", PUBLIC + "yxkc")])
         self.assertEqual(self.record.call_args.args[1], Outcome.UNKNOWN)
         self.assertEqual(self.board.state("M001"), "待核对")
         self.assertEqual(self.mon.snapshot()["st"], "ended")
@@ -240,7 +318,7 @@ class WebMonitorTests(OfflineCase):
             self.mon.start(self.rows(1), "auto", 5)
 
     def test_read_timeouts_stop_after_bounded_backoff(self):
-        self.mon.start(self.rows(5), "auto", 5)
+        self.mon.start(self.rows(5), "notify", 5)
         self.desk.session._exchange = Mock(side_effect=TimeoutError)
         for seconds in (0, 5, 10):
             self.clock += seconds
@@ -266,17 +344,17 @@ class WebDemoMonitorTests(OfflineCase):
         mon = Monitor(desk, lambda row, *_: receipts.append(row["kcrwdm"]), monotonic=lambda: clock)
         mon.start(list(desk.board.watched.values()), "auto", 5)
         mon.tick()
-        self.assertEqual(receipts, ["T-301"])
+        self.assertEqual(receipts, ["T-301", "T-302", "T-312"])
         self.assertEqual([t["st"] for t in mon.snapshot()["tg"]], ["done", "active", "active"])
         clock = 5
         mon.tick()
         self.assertEqual(mon.snapshot()["q"], 2)
-        self.assertEqual(receipts, ["T-301"])
+        self.assertEqual(receipts, ["T-301", "T-302", "T-312", "T-302", "T-312"])
         self.assertTrue(mon.running)
         school.release()
         clock = 10
         mon.tick()
-        self.assertEqual(receipts, ["T-301", "T-312"])
+        self.assertEqual(receipts, ["T-301"] + ["T-302", "T-312"] * 3)
         self.assertIn("排课重叠", mon.snapshot()["why"])
         self.assertFalse(mon.running)
         mon.end()

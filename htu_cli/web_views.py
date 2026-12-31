@@ -112,6 +112,7 @@ def list_view(desk, page, q, number, size):
 
 def reply(outcome, report):
     kind = {Outcome.ACK: "accepted", Outcome.FULL: "full", Outcome.REJECTED: "declined",
+            Outcome.NOT_OPEN: "declined",
             Outcome.STOPPED: "actionRequired", Outcome.UNKNOWN: "uncertain",
             Outcome.PRESENT: "uncertain"}.get(outcome, "declined")
     return dict(o=kind, m=reason(report, outcome.value))

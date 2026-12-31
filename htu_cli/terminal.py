@@ -111,7 +111,7 @@ class Terminal:
         return input(prompt)
 
     def confirm_enrollment(self, task: str, *, monitor=False) -> bool:
-        action = "授权持续监控并在有名额时自动选课" if monitor else "确认选课"
+        action = "授权立即提交并持续自动选课" if monitor else "确认选课"
         return self._confirm_write(task, action)
 
     def confirm_withdrawal(self, task: str) -> bool:

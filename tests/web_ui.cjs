@@ -7,8 +7,8 @@ const states = JSON.parse(fs.readFileSync(0, 'utf8'));
 const lastState = states.at(-1);
 const nodes = new Map(), listeners = {}, sent = [];
 const logs=[
-  {id:2,at:4200,status:200,code:0,name:'cancel',method:'POST',action:'a2',receipt:'a2r1',ms:20,bytes:52,preview:'模拟退选成功'},
-  {id:1,at:2300,status:200,code:0,name:'add',method:'POST',action:'a1',receipt:'a1r1',ms:23,bytes:64,preview:'模拟选课成功 <script>'}
+  {id:2,at:4200,status:200,code:0,name:'cancel',method:'POST',action:'a2',receipt:'a2r1',ms:20,bytes:52,preview:'模拟退选成功',httpsReused:true,connectMs:0},
+  {id:1,at:2300,status:200,code:0,name:'add',method:'POST',action:'a1',receipt:'a1r1',ms:23,bytes:64,preview:'模拟选课成功 <script>',httpsReused:false,connectMs:12.25}
 ];
 function network(msg){
   if(msg.id)return logs.find(r=>r.id===msg.id);
@@ -243,6 +243,12 @@ function click(a,params={}){
     click('netPart',{v});run('paint()');
     assert.ok(element('#pane').innerHTML.includes(label));
   }
+  assert.match(element('#pane').innerHTML,/HTTPS 连接<\/dt><dd>新建<\/dd><dt>连接准备<\/dt><dd>12\.25 ms<\/dd>/);
+  click('netSelect',{id:'2'});await settle();run('paint()');
+  assert.match(element('#pane').innerHTML,/HTTPS 连接<\/dt><dd>复用<\/dd><dt>连接准备<\/dt><dd>0 ms<\/dd>/);
+  delete logs[0].httpsReused;delete logs[0].connectMs;
+  click('netSelect',{id:'2'});await settle();run('paint()');
+  assert.match(element('#pane').innerHTML,/HTTPS 连接<\/dt><dd>未知<\/dd><dt>连接准备<\/dt><dd>—<\/dd>/);
   run("Traffic.filter('q','cancel')");await settle();run('paint()');
   assert.doesNotMatch(element('#list').innerHTML,/>add</);
   assert.ok(!sent.some(x=>['add','drop','start','batch'].includes(x.op)));
@@ -304,8 +310,40 @@ function click(a,params={}){
   assert.ok(!sent.some(x=>x.op==='start'));
   run("S.manage=null;S.personal['T-302']='needsReview'");
   assert.equal(run("watchPlan().ids.join()"),'T-301');
-  run("S.personal={};S.manage='watch';S.marked.add('T-302');A.watchNow()");
+  // 人数快照已满或未知都不影响自动选课。单门确认框与名单使用同一份模式说明。
+  run("S.personal={};S.cnt['T-301']={e:5,c:5};S.cnt['T-302']={e:null,c:null};S.wset={mode:'auto',iv:30};A.watchOne({id:'T-301'});paint()");
+  for(const target of ['#pane','#mask']){
+    assert.match(element(target).innerHTML,/逐门直接提交.*非选课时间.*下一轮/);
+    assert.match(element(target).innerHTML,/只查询人数，不提交/);
+  }
+  assert.match(element('#list').innerHTML,/人数仅为快照/);
+  assert.equal(run("watchPlan().ids.join()"),'T-301,T-302,T-303');
+  const beforeStart=sent.length;
+  run("A.close();S.manage='watch';S.marked.add('T-302');A.watchNow()");
   await settle();
   assert.deepEqual(sent.filter(x=>x.op==='start').map(x=>x.ids),[['T-302']]);
+  const start=sent.find(x=>x.op==='start');
+  assert.equal(start.mode,'auto');
+  assert.equal(start.interval,30);
+  assert.ok(!sent.slice(beforeStart).some(x=>['query','mine','add'].includes(x.op)));
+  // 回执展示本次拒绝，监控行独立展示仍在等待的状态，不把选课轮数算作查询次数。
+  run(`S.manage=null;S.watch=['T-301','T-302'];S.personal={'T-301':'enrolled'};
+       M={...freshMonitor(),st:'running',mode:'auto',q:2,sub:3,iv:30,
+          tg:[{id:'T-301',st:'done',note:'已选上'},{id:'T-302',st:'active',note:'非选课时间，等下一轮'}]};paint()`);
+  assert.match(element('#list').innerHTML,/剩余.*1 门.*轮次.*2 轮.*提交.*3 次/);
+  assert.match(element('#list').innerHTML,/已选上.*监控中.*非选课时间，等下一轮/s);
+  assert.doesNotMatch(element('#list').innerHTML,/后查询下一轮/);
+  run("M.fly='query';paint()");
+  assert.doesNotMatch(element('#mon').innerHTML,/正在查询名额/);
+  run("M.fly='submit';M.flyId='T-302';paint()");
+  assert.match(element('#mon').innerHTML,/已提交 T-302，等待回执/);
+  run("M.mode='notify';M.fly='query';M.flyId=null;paint()");
+  assert.match(element('#mon').innerHTML,/正在查询名额/);
+  assert.match(element('#list').innerHTML,/仅提醒 · 不提交/);
+  run("M=freshMonitor();S.ctx.mode='weight';paint()");
+  assert.equal(run("watchPlan().mode"),'notify');
+  assert.match(element('#pane').innerHTML,/value="auto" disabled/);
+  run("S.view='rec';S.rtab='rec';S.receipts=[{key:'a1r1',at:2300,id:'T-302',title:'模拟课',o:'declined',m:'当前非选课时间'}];paint()");
+  assert.match(element('#list').innerHTML,/未选上.*当前非选课时间/);
   console.log('ok');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -7,7 +7,7 @@ from tests.test_window import WindowCase
 class WatchWindowTests(WindowCase):
 
     def test_automatic_monitor_uses_real_timer_and_never_reprompts(self):
-        from htu_cli.transport import PUBLIC, ADD, CARDS
+        from htu_cli.transport import ADD, CARDS
         from htu_cli.course_demo import _json
         a = self.prepare()
         site = a.desk.school
@@ -15,9 +15,8 @@ class WatchWindowTests(WindowCase):
         exchange = a.desk.session._exchange
         def simulate(req):
             sent.append((req.selector, time.monotonic()))
-            if req.selector == ADD and len(sent) == 3:
-                # 第一次发现空位，但到提交时名额已用完。此失败回执为合成数据。
-                return _json({"code": -1, "data": False, "message": "该教学班名额已满"})
+            if req.selector == ADD and len(sent) == 1:
+                return _json({"code": -1, "data": False, "message": "当前非选课时间"})
             return exchange(req)
 
         with (patch("htu_cli.desktop_watch.configure", return_value=(5, "M002")) as configure,
@@ -28,6 +27,8 @@ class WatchWindowTests(WindowCase):
             watch = a.watch
             self.assertTrue(watch.active)
             self.assertEqual(watch.submissions, 1)
+            self.assertIn("非选课时间", a.monitor["text"])
+            self.assertIn("当前非选课时间", a.desk.board.receipts[0])
             self.popup.assert_not_called()
             until = time.monotonic() + 9
             while a.watch and time.monotonic() < until:
@@ -38,14 +39,14 @@ class WatchWindowTests(WindowCase):
             self.assertIsNone(a.watch_timer)
             self.assertFalse(a.desk.catalog.details.monitoring)
             self.assertEqual((watch.polls, watch.submissions, site.writes), (2, 2, 1))
-            self.assertEqual([path for path, _ in sent[:6]], [PUBLIC+"kxkc", PUBLIC+"yxkc", ADD] * 2)
+            self.assertEqual([path for path, _ in sent[:2]], [ADD, ADD])
             # 结束后预读才恢复，计时器调度不同会影响是否已经有下一次资料请求。
-            self.assertTrue(all(path.startswith(CARDS + "jxrl?") for path, _ in sent[6:]))
-            self.assertGreaterEqual(sent[3][1] - sent[2][1], 5)
+            self.assertTrue(all(path.startswith(CARDS + "jxrl?") for path, _ in sent[2:]))
+            self.assertGreaterEqual(sent[1][1] - sent[0][1], 5)
             prompt.assert_not_called()
             configure.assert_called_once()
             self.assertEqual(a.tree.set("0", "add"), "已选")
-            self.assertIn("累计查询 2 次 · 提交 2 次", self.popup.call_args.args[2])
+            self.assertIn("累计 2 轮 · 提交 2 次", self.popup.call_args.args[2])
 
     def prepare(self):
         a = self.app
@@ -104,6 +105,7 @@ class WatchWindowTests(WindowCase):
 
     def test_auto_one_submit_and_no_timer_left(self):
         a = self.prepare()
+        a._row()["pkrs"] = None
         with patch("htu_cli.desktop_watch.configure", return_value=(60, "M002")):
             a.start_watch()
             self.settle()
@@ -121,13 +123,13 @@ class WatchWindowTests(WindowCase):
             self.settle()
             self.assertTrue(a.watch.active)
             self.assertEqual(a.tree.selection(), ("0",))
-            self.assertEqual(a.tree.set("0", "add"), "已满")
+            self.assertIn("名额已满", a.monitor["text"])
             self.assertTrue(a.desk.catalog.details.monitoring)
             self.assertIsNotNone(a.watch_timer)
             a.stop_watch()
             self.assertFalse(a.desk.catalog.details.monitoring)
             self.assertIsNone(a.watch_timer)
-            self.assertFalse(a.desk.session.add_attempted)
+            self.assertEqual(a.desk.session.add_count, 1)
             a.start_watch()
             self.settle()
             a.logout()

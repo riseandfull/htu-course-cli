@@ -278,9 +278,7 @@ class CourseMenu:
         self.ui.tell(describe(self.session, row))
         self.ui.tell(PERIOD)
         self.ui.tell("离线模拟，不会访问学校。" if self.mock else "真实联网，仅监控以上教学班。")
-        if seat_opportunity(row) is None:
-            raise ClientError("人数无法核对，不能开始监控。")
-        raw = self.ui.ask("查询间隔 5 至 86400 秒（默认 5）> ").strip()
+        raw = self.ui.ask("每轮间隔 5 至 86400 秒（默认 5）> ").strip()
         if raw and (not raw.isascii() or not raw.isdecimal() or len(raw) > 5
                     or not 5 <= int(raw) <= 86400):
             raise ClientError("请填写 5 至 86400 之间的整数秒。")
@@ -289,30 +287,33 @@ class CourseMenu:
         if mode not in ("", "1", "2"):
             return
         authorized_task = None
-        if mode != "1":
-            self.ui.tell(f"普通模式 qz=-1，每 {interval} 秒查一次。发现名额并核对已选后直接提交，不再询问。")
-            self.ui.tell("仅当服务器明确拒绝且提示名额已满时继续监控，下一轮重新查询。"
+        if mode == "1":
+            if seat_opportunity(row) is None:
+                raise ClientError("人数无法核对，不能开始名额提醒。")
+        else:
+            self.ui.tell("普通模式 qz=-1，授权后立即提交，每轮不查人数和已选，不再询问。")
+            self.ui.tell(f"教务明确提示非选课时间或名额已满时，等待 {interval} 秒后继续提交。"
                          "成功、验证、警告、结果未知、其他异常或手动停止时结束。")
             if self.ui.confirm_enrollment(task, monitor=True) is not True:
                 self.ui.tell("已取消，未开始监控。")
                 return
             authorized_task = task
         watch = Watch(self.catalog, row, seat_opportunity, interval=interval,
-                      authorized_task=authorized_task, clock=self.clock)
+                      authorized_task=authorized_task, direct=authorized_task is not None, clock=self.clock)
         self.ui.tell("监控中，按 Ctrl+C 停止。请保持窗口运行和电脑唤醒。")
         try:
             while watch.active:
                 result = watch.tick(self.ui)
-                if result.row:
+                if result.row and authorized_task is None:
                     self.candidates[task] = result.row.copy()
                     self._line(task, result.row)
-                self.ui.tell(f"{datetime.now(BEIJING):%H:%M:%S}　查询 {watch.polls} 次 · "
+                self.ui.tell(f"{datetime.now(BEIJING):%H:%M:%S}　第 {watch.polls} 轮 · "
                              f"提交 {watch.submissions} 次　{result.message}")
                 if result.outcome is not None:
                     self._record(result.outcome)
                 if result.next_seconds is None:
                     break
-                self.ui.tell(f"{result.next_seconds} 秒后继续核对。")
+                self.ui.tell(f"{result.next_seconds} 秒后进入下一轮。")
                 time.sleep(result.next_seconds)
         except KeyboardInterrupt:
             self.ui.tell("已停止监控，返回菜单。")

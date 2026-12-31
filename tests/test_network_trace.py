@@ -168,17 +168,24 @@ class NetworkTraceTests(OfflineCase):
     def test_timing_and_sizes_from_mock_https(self):
         with patch("htu_cli.transport.http.client.HTTPSConnection") as factory:
             reply = factory.return_value.getresponse.return_value.__enter__.return_value
-            reply.status, reply.length = 200, 0
+            reply.status, reply.length, reply.will_close = 200, 0, False
             reply.headers = response(kind="application/json").headers
             reply.read.return_value = b'{"code":0,"data":{}}'
             session = self.traced(https_exchange)
             session.read_public("config", {})
             record = session.network.read({"id": 1})
-            for field in ("ms", "waitMs", "downloadMs"):
+            self.assertIs(record["httpsReused"], False)
+            for field in ("ms", "connectMs", "waitMs", "downloadMs"):
                 self.assertGreaterEqual(record[field], 0)
             self.assertEqual(record["requestBytes"], 0)
             self.assertEqual(record["code"], 0)
             self.assertEqual(record["bytes"], len(reply.read.return_value))
+            with patch("htu_cli.transport.select.select", return_value=([], [], [])):
+                session.read_public("config", {})
+            reused = session.network.read({"id": 2})
+            self.assertIs(reused["httpsReused"], True)
+            self.assertEqual(reused["connectMs"], 0)
+            factory.return_value.connect.assert_called_once()
 
     def test_pagination_and_preview_limits(self):
         result = _json({"total": 150, "rows": [{"kcmc": "甲" * 500} for _ in range(150)]})
@@ -279,7 +286,7 @@ class OperationLinkTests(OfflineCase):
             detail = self.run_op("network", id=requests[1]["id"])
             self.assertEqual(detail["form"]["kcrwdm"], row["id"])
 
-    def test_monitor_round_shares_query_but_not_other_courses_submissions(self):
+    def test_monitor_round_has_only_each_courses_own_submission(self):
         finished = Event()
         monitor = self.rt.monitor
         tick = monitor.tick
@@ -296,11 +303,11 @@ class OperationLinkTests(OfflineCase):
                 state = self.rt.state()
         action = state["acts"][0]
         self.assertEqual(action["kind"], "write")
-        self.assertEqual([r["name"] for r in self.requests(action)], ["kxkc", "yxkc", "add", "add"])
+        self.assertEqual([r["name"] for r in self.requests(action)], ["add", "add"])
         self.assertEqual(len(state["view"]["receipts"]), 2)
         for row in state["view"]["receipts"]:
             linked = self.requests(row)
-            self.assertEqual([x["name"] for x in linked], ["kxkc", "yxkc", "add"])
+            self.assertEqual([x["name"] for x in linked], ["add"])
             self.assertEqual(linked[-1]["receipt"], row["key"])
             self.assertEqual(self.run_op("network", id=linked[-1]["id"])["form"]["kcrwdm"], row["id"])
 

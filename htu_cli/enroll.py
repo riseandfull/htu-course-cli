@@ -15,6 +15,7 @@ class Outcome(Enum):
     UNKNOWN = "结果未知"
     STOPPED = "已停止"
     FULL = "名额已满"
+    NOT_OPEN = "非选课时间"
     REJECTED = "教务未接受"
 
 
@@ -23,6 +24,15 @@ _FULL_MESSAGE = re.compile(
     r"(?:选课失败[，,:：。])?(?:(?:该|本|此)?(?:门)?(?:教学班|课程|班级))?"
     r"(?:(?:(?:选课|已选)?人数|名额|容量|限选人数)?(?:已|已经)(?:选满|满员|满|达(?:到)?上限)"
     r"|(?:名额|余量)不足|无剩余名额)[。！!]*"
+)
+
+
+# 只将完整的时间拒绝归入等待，含其他原因、验证或操作要求的回执交由用户处理。
+_NOT_OPEN_MESSAGE = re.compile(
+    r"(?:选课失败[，,:：。！!])?(?:当前|现在|目前|此时)?(?:还|尚)?"
+    r"(?:(?:是?非|不是|并非|不在|未在|未到达?|没到|未进入)(?:本轮|本阶段)?选课(?:时间(?:段|范围)?|时段)内?"
+    r"|选课(?:时间|时段)?(?:还|尚)?(?:未到|未开始|未开放|没开始))"
+    r"(?:[，,。](?:不能|无法|不允许)(?:进行)?选课)?[。！!]*"
 )
 
 
@@ -47,7 +57,7 @@ def _reconcile(catalog, target, ui):
 
 def attempt(catalog: Catalog, task: str, weighted: bool, ui, *, clock=None,
             candidate: dict | None = None, describe_target=describe, listed=False,
-            batch_selected: list[dict] | None = None, before_send=None) -> Outcome:
+            batch_selected: list[dict] | None = None, before_send=None, direct_monitor=False) -> Outcome:
     """每次执行只有一个发送点。旧版 clock 参数仅保留调用兼容性，受理时间由教务判断。"""
     session = catalog.session
     session.check_add(task)
@@ -88,7 +98,10 @@ def attempt(catalog: Catalog, task: str, weighted: bool, ui, *, clock=None,
     # 逐门关联实际提交及其后续只读对账。批次共用的查重仍属于整次操作。
     with session.write_phase(), session.network.target(task) if session.network is not None else nullcontext():
         # 批量操作在同一个写入区间内读取一次完整清单，并逐门加入成功回执。
-        selected = catalog.selected() if batch_selected is None else batch_selected
+        selected = batch_selected
+        if selected is None:
+            # 直接监控只使用会话内已知状态。写入不明时仍须走独立的只读对账。
+            selected = () if direct_monitor else catalog.selected()
         for row in selected:
             key = printable(row.get("kcrwdm"))
             if not key:
@@ -100,7 +113,8 @@ def attempt(catalog: Catalog, task: str, weighted: bool, ui, *, clock=None,
             # 查重期间用户仍可撤销本批或监控任务，已送达的请求继续接收回执。
             before_send()
         try:
-            return _send_and_check(catalog, target, weight, ui, batch=batch_selected is not None)
+            return _send_and_check(catalog, target, weight, ui, batch=batch_selected is not None,
+                                   direct_monitor=direct_monitor)
         except KeyboardInterrupt:
             # 用户中断后不再发起网络请求，也不能声称服务器已取消执行。
             session.clear()
@@ -108,7 +122,7 @@ def attempt(catalog: Catalog, task: str, weighted: bool, ui, *, clock=None,
             return Outcome.UNKNOWN
 
 
-def _send_and_check(catalog, target, weight, ui, *, batch=False) -> Outcome:
+def _send_and_check(catalog, target, weight, ui, *, batch=False, direct_monitor=False) -> Outcome:
     session = catalog.session
     task = printable(target["kcrwdm"])
     previous = session.write_state(task)
@@ -150,6 +164,9 @@ def _send_and_check(catalog, target, weight, ui, *, batch=False) -> Outcome:
     elif _FULL_MESSAGE.fullmatch("".join(message.split())):
         ui.tell("服务器明确提示名额已满，本次未选上。")
         return Outcome.FULL
+    elif direct_monitor and _NOT_OPEN_MESSAGE.fullmatch("".join(message.split())):
+        ui.tell("教务提示非选课时间，本次未选上。")
+        return Outcome.NOT_OPEN
     elif batch and message and "已隐藏" not in message and not re.search(
         "验证|警告|确认|继续|频繁|稍后|限制访问|重新登录|会话|未登录|非选课|选课时间|暂停|认证"
         "|时间|时段|未到|开始|开放|结束|截止|关闭|受理|未开启|已过期", "".join(message.split())

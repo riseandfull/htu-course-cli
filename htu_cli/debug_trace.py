@@ -215,11 +215,12 @@ class DebugTrace:
         mon = monitor.snapshot()
         pre = desk.catalog.details
         mode = "自动选课" if mon["mode"] == "auto" else "仅提醒"
+        counter = "轮次" if mon["mode"] == "auto" else "查询"
         state = _STATES.get(mon["st"], "未知")
         targets = sum(t["st"] == "active" for t in mon["tg"])
         progress = "中断" if pre.error else "暂停" if pre.paused else "读取中" if pre.running else "空闲"
         samples = (
-            ("monitor", "watch", f"{state} · {mode} · 目标 {targets} · 查询 {mon['q']} · 提交 {mon['sub']}"),
+            ("monitor", "watch", f"{state} · {mode} · 目标 {targets} · {counter} {mon['q']} · 提交 {mon['sub']}"),
             ("calendar", "preload", f"{progress} · {pre.done}/{pre.total} · 失败 {pre.failed}"),
             ("status", "candidate", f"候选 {len(desk.candidates)} · 监控名单 {len(desk.board.watched)}"),
         )
